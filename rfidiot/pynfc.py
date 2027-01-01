@@ -526,6 +526,15 @@ class NFC(_ISODEP):
             ctypes.c_void_p,
             ctypes.c_size_t,
         ]
+        # select ONE passive target (nm passed by value); iClass needs a Type B
+        # activation then the iClass modulation, in sequence, field kept up.
+        self.libnfc.nfc_initiator_select_passive_target.argtypes = [
+            ctypes.c_void_p,
+            NFC_MODULATION,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_void_p,
+        ]
         self.libnfc.nfc_initiator_transceive_bytes.argtypes = [
             ctypes.c_void_p,
             ctypes.c_void_p,
@@ -731,20 +740,83 @@ class NFC(_ISODEP):
         return None
 
     def selectICLASS(self):
-        """Detect and initialise an iClass card, returns an ICLASS() object."""
+        """Detect and initialise an iClass (Picopass) card, returns an ICLASS().
+
+        An iClass card is woken by an ISO 14443-2 Type B activation FIRST, then
+        the iClass-specific modulation - in sequence, field kept up (exactly as
+        nfc-iclass's iclass_select does). Polling the iClass modulation on its own
+        (the previous implementation) does not wake the card and always failed."""
         if rfidiotglobals.Debug:
             self.log.debug("Polling for ICLASS cards")
         self.powerOff()
         self.powerOn()
-        nm = NFC_MODULATION()
-        target = (NFC_TARGET * MAX_TARGET_COUNT)()
-        nm.nmt = NMT_ISO14443BICLASS
-        nm.nbr = NBR_106
-        if self.libnfc.nfc_initiator_list_passive_targets(
-            self.device, nm, ctypes.byref(target), MAX_TARGET_COUNT
-        ):
-            return ICLASS(target[0].nti.nic)
-        return None
+        # only try once per modulation, and keep the field up between the two selects
+        self.libnfc.nfc_device_set_property_bool(self.device, NP_INFINITE_SELECT, False)
+        nt = NFC_TARGET()
+        nmB = NFC_MODULATION()
+        nmB.nmt = NMT_ISO14443B
+        nmB.nbr = NBR_106
+        if self.libnfc.nfc_initiator_select_passive_target(
+            self.device, nmB, None, 0, ctypes.byref(nt)
+        ) < 0:
+            return None
+        nmI = NFC_MODULATION()
+        nmI.nmt = NMT_ISO14443BICLASS
+        nmI.nbr = NBR_106
+        if self.libnfc.nfc_initiator_select_passive_target(
+            self.device, nmI, None, 0, ctypes.byref(nt)
+        ) <= 0:
+            return None
+        return ICLASS(nt.nti.nic)
+
+    # ------------------------------------------------- raw iClass transceive
+    def iclass_transceive(self, frame, rxmax=16, timeout=-1):
+        """Exchange one raw iClass/Picopass frame after selectICLASS().
+
+        `frame` is a list/bytes that already carries its iClass CRC where the
+        command needs one (use the rfidiot.loclass cmd_* builders). Returns the
+        response bytes (card CRC included), or None on an RF/timeout error.
+        libnfc's BICLASS mode sends the frame as-is (no 14443 framing), exactly
+        as nfc-iclass does with nfc_initiator_transceive_bytes."""
+        frame = list(frame)
+        tx = (ctypes.c_ubyte * len(frame))(*frame)
+        rx = (ctypes.c_ubyte * rxmax)()
+        rxlen = self.libnfc.nfc_initiator_transceive_bytes(
+            self.device, ctypes.byref(tx), ctypes.c_size_t(len(tx)),
+            ctypes.byref(rx), ctypes.c_size_t(rxmax), timeout)
+        if rxlen < 0:
+            if rfidiotglobals.Debug:
+                self.log.debug("iclass_transceive rv=%d" % rxlen)
+            return None
+        return bytes(rx[:rxlen])
+
+    def iclass_readblock(self, block):
+        "read one 8-byte iClass block (public, or after auth); bytes or None"
+        from rfidiot import loclass
+        resp = self.iclass_transceive(loclass.cmd_read(block), rxmax=10)
+        if not resp or len(resp) < 8:
+            return None
+        return resp[:8]                     # drop the 2 trailing CRC bytes
+
+    def iclass_readcheck(self, debit=True):
+        "READCHECK (0x88/0x18 block 2): returns the 8-byte card challenge (e-purse)"
+        from rfidiot import loclass
+        return self.iclass_transceive(loclass.cmd_readcheck(debit), rxmax=8)
+
+    def iclass_check(self, mac):
+        "CHECK (0x05 + nR=0 + readerMAC): returns the 4-byte card TMAC or None"
+        from rfidiot import loclass
+        return self.iclass_transceive(loclass.cmd_check(mac), rxmax=4)
+
+    def iclass_authenticate(self, div_key, debit=True):
+        "authenticate an app area with a diversified key (READCHECK->MAC->CHECK)"
+        from rfidiot import loclass
+        challenge = self.iclass_readcheck(debit)
+        if not challenge or len(challenge) < 8:
+            return False
+        mac = loclass.doReaderMAC(challenge[:8], div_key)
+        tmac = self.iclass_check(mac)
+        return bool(tmac) and len(tmac) >= 4
 
     # ----------------------------------------------------- software ISO 14443-4
     def enable_software_tcl(self):
@@ -856,11 +928,12 @@ class NFC(_ISODEP):
             nai.abtAts[i] = ats[i]
         return nt
 
-    def initAsTarget(self, nfc_target, timeout=0, raw=True):
+    def initAsTarget(self, nfc_target, timeout=0, raw=True, quiet=False):
         """Enter target (card-emulation) mode and block until an initiator
         activates us. timeout is in ms (0 = block indefinitely). Returns
         (True, rx_hex) where rx_hex is the first command the initiator sent on
         activation ('' if none), or (False, rc) with the libnfc return code.
+        quiet=True suppresses libnfc's error print, for re-arming on a timeout.
 
         With raw=True (the default) libnfc "easy framing" is turned off before
         entering target mode. This is required for an ISO 14443-A (non-DEP)
@@ -882,7 +955,8 @@ class NFC(_ISODEP):
             int(timeout),
         )
         if rxlen < 0:
-            self.libnfc.nfc_perror(self.device, b"nfc_target_init")
+            if not quiet or rfidiotglobals.Debug:  # debug overrides quiet
+                self.libnfc.nfc_perror(self.device, b"nfc_target_init")
             return False, rxlen
         # Set raw framing *after* nfc_target_init - it resets these properties, so
         # setting them earlier has no effect and target send/receive then fail
@@ -903,7 +977,7 @@ class NFC(_ISODEP):
             self.device, ctypes.byref(rx), ctypes.c_size_t(MAX_FRAME_LEN), int(timeout)
         )
         if rxlen < 0:
-            if not quiet:
+            if not quiet or rfidiotglobals.Debug:  # debug overrides quiet
                 self.libnfc.nfc_perror(self.device, b"nfc_target_receive_bytes")
             return False, rxlen
         return True, "".join([f"{x:02x}" for x in rx[:rxlen]]).upper()
@@ -914,6 +988,16 @@ class NFC(_ISODEP):
         CRC, so a host answering anticollision itself needs it off (see
         emulateuid.py), appending CRC_A to the SAK by hand."""
         self.libnfc.nfc_device_set_property_bool(self.device, NP_HANDLE_CRC, bool(on))
+
+    def abort(self):
+        """abort a blocking initiator/target command (libnfc nfc_abort_command).
+        Safe to call from another thread: it makes a pending initAsTarget or
+        targetReceive return NFC_EOPABORTED so the caller can stop cleanly,
+        without the hard kill that can wedge a PN533 (see emulateuid.py)."""
+        try:
+            return self.libnfc.nfc_abort_command(self.device)
+        except Exception:
+            return None
 
     def targetSend(self, apdu, timeout=0):
         "send one frame (hex in) back to the initiator; (True, nbytes) or (False, rc)"
@@ -1382,9 +1466,10 @@ class ACR122CCID(_ISODEP):
             self.log.error("%s: %s" % (what, r.hex().upper() or "no reply"))
         return err
 
-    def initAsTarget(self, nfc_target, timeout=0, raw=True):
+    def initAsTarget(self, nfc_target, timeout=0, raw=True, quiet=False):
         """Enter target (card-emulation) mode and block until an initiator
-        activates us; as NFC.initAsTarget. timeout is in ms (0 = for ever)."""
+        activates us; as NFC.initAsTarget. timeout is in ms (0 = for ever).
+        quiet is accepted for call compatibility (a timeout returns silently)."""
         nai = nfc_target.nti.nai
         uid = list(nai.abtUid[:nai.uiUidLen])
         if len(uid) != 4 or uid[0] != 0x08:  # the PN532 only sends 08 + NFCID1t
@@ -1484,6 +1569,7 @@ class CCIDDev():
         self._iface = 0
         self._seq = _os.urandom(1)[0]
         self._atr = []
+        self._slot = 0          # CCID bSlot; 0 = contact, 1 = contactless (e.g. OMNIKEY iCLASS)
         self.log = logging.getLogger("pynfc.cciddev")
         if not self.log.handlers:
             sh = logging.StreamHandler()
@@ -1590,7 +1676,7 @@ class CCIDDev():
         self._seq = (self._seq + 1) & 0xFF
         n = len(payload)
         hdr = [msgtype, n & 0xFF, (n >> 8) & 0xFF, (n >> 16) & 0xFF, (n >> 24) & 0xFF,
-               0x00, self._seq, p1, p2 & 0xFF, p3 & 0xFF]
+               self._slot & 0xFF, self._seq, p1, p2 & 0xFF, p3 & 0xFF]
         self._bulk(self.EP_OUT, hdr + list(payload), timeout_ms)
         out = bytearray()
         while True:
@@ -1643,6 +1729,17 @@ class CCIDDev():
         if len(r) < 2:
             raise IOError("short CCID response (%d bytes)" % len(r))
         return list(r[:-2]), r[-2], r[-1]
+
+    def set_slot(self, slot):
+        "select the CCID slot (0 = contact, 1 = contactless) for subsequent commands"
+        self._slot = slot & 0xFF
+
+    def escape(self, payload):
+        """send a raw PC_to_RDR_Escape (vendor control) - used for the OMNIKEY iCLASS
+        proprietary command datagram, bypassing pcscd/libccid (which has no escape for
+        this reader). `payload` is the vendor datagram (e.g. the 0xf7-wrapped APDU);
+        returns the response's abData."""
+        return self._ccid(0x6B, list(payload))     # PC_to_RDR_Escape
 
     def deconfigure(self):
         fd = getattr(self, "_fd", None)

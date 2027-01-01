@@ -60,7 +60,7 @@ Three layers:
    ePassport BAC/secure messaging). Reader dispatch is `if self.readertype ==
    self.READER_*` branches throughout — the reader-type constants (`READER_ACG`,
    `READER_PCSC`, `READER_LIBNFC`, `READER_FROSCH`, `READER_ANDROID`, `READER_DEMOTAG`,
-   `READER_CHAMELEON`, `READER_TWN4`, `READER_PROXMARK`, `READER_NONE`, and PC/SC subtypes `READER_ACS`/`READER_OMNIKEY`/`READER_SCM`) are
+   `READER_CHAMELEON`, `READER_TWN4`, `READER_PN5180`, `READER_PROXMARK`, `READER_NONE`, and PC/SC subtypes `READER_ACS`/`READER_OMNIKEY`/`READER_SCM`) are
    class attributes. Adding reader support to a method usually means adding a branch.
    ISO 15693 / NXP ICODE native commands go through one such seam,
    `iso15693_transceive()` (raw-frame dispatch; Proxmark3 real, libnfc/PC-SC stubbed);
@@ -101,7 +101,11 @@ Three layers:
      with a Passive Authentication hook (see below). Add the `PACE` keyword after the
      MRZ to access the chip with PACE instead of BAC (via `rfidiot/pace.py`).
    - `rfidiot-cli.py` — general command dispatcher (`IDENTIFY`, `APDU`, `DUMP`,
-     `MF AUTH/READ/WRITE/CLONE`, `SELECT`, `SCRIPT`); good reference for driving the library.
+     `MF AUTH/READ/WRITE/CLONE`, `DESFIRE …`, `ICLASS SELECT/READ/DUMP/AUTH/DECRYPT`,
+     `SELECT`, `SCRIPT`); good reference for driving the library. The `ICLASS` group (standalone
+     primitives, chained in one run) drives iCLASS over either backend: a libnfc reader (`-f`,
+     raw-frame loclass) or an OMNIKEY (`-r`, PC/SC escape via `card.pcsc_connection.control` +
+     the secured session — `OmnikeyIClass` takes a `control_fn` to run on the existing connection).
    - `ChAP.py` — "Chip And PIN": contact/contactless EMV reader. An ordinary client:
      it uses `rfidiot.card`, so reader selection is the standard global options
      (`-f <n>` libnfc, `-r <n>` PC/SC, `-R`); its own feature flags are parsed from
@@ -133,6 +137,26 @@ Three layers:
      ePassport (BAC/DG2) and an EMV card (cert chain), single-host and over a socket. NB a
      PN533 target can wedge if the emulator is `kill`ed (SIGTERM) instead of Ctrl-C'd — then
      it needs a replug.
+   - `iclass.py` — read HID **iCLASS / Picopass** cards via an **OMNIKEY CardMan 5x21**
+     (pcscd + HID's `ifdokccid` driver). iCLASS is not reachable over standard PC/SC
+     (MIFARE-only, returns 6981); this drives the OMNIKEY proprietary `SCardCLICCTransmit`
+     escape directly — `SCardControl(0x42000C21, [0xF7]+len(8-byte LE)+apdu, padded to 263)` —
+     from 64-bit Python (no 32-bit libsyncapi / libssl.0.9.8). Standalone (auto-finds the
+     OMNIKEY contactless slot), not the usual `rfidiot.card` path. `IDENTIFY` (CSN/config/AIA,
+     plain), `DUMP [start end]` and `READ <blk>` (secured: Manage-Session → Authenticate reader
+     key slot 0x21 → Read, no 2nd Manage-Session) — secured mode is mandatory for the HID app.
+     `DECRYPT` 3DES-decrypts the app1 credential and decodes PACS/Wiegand (the 16-byte HID
+     transport key is not shipped — give it via `-k`, `$RFIDIOT_ICLASS_DECRYPTKEY`, or
+     `~/.rfidiot/iclass_decryptionkey.bin`). The iCLASS cipher/diversification live in
+     `rfidiot/loclass.py`. NB only ~one secured session works per physical card placement —
+     after a read the card's RF link desyncs (everything → 6982) and software reset won't clear
+     it; remove and re-present the card between runs. `-f <dev>` instead selects a **libnfc
+     PN53x/PN5180 raw-frame backend** (`LibnfcIClass`): selectICLASS then loclass command frames
+     over `pynfc.iclass_transceive`, with CSN-diversified default-key auth (READCHECK→MAC→CHECK) —
+     the card crypto done on the host with our own `loclass` keys, no reader key slot. HW-verified
+     on a PN532 (`-f pn532_uart:/dev/ttyUSB0`): full dump + DECRYPT match the OMNIKEY. Needs a
+     reader that can modulate iCLASS — a working PN532 (the SCL3711/PN533 and some clones can't;
+     set the module's interface DIP switch to UART/HSU) or the PN5180.
 
 ### Support modules in `rfidiot/`
 - `iso15693.py` — ISO/IEC 15693 (vicinity cards) + NXP ICODE protocol layer:
@@ -144,10 +168,22 @@ Three layers:
   client's `hf 15 raw` as a raw ISO 15693 transceiver (RFIDIOt builds the frames). First
   15693 transceive backend, hw-verified on an RDV4 (INVENTORY/INFO/READ/WRITE/SECURITY/
   SIGNATURE); the `hf 15 raw` output parser is the piece most likely to need a tweak on a
-  different Iceman build (see `TODO.md` §20). Wires up **only** the Proxmark's 15693/ICODE
+  different Iceman build (see `TODO.md` §24). Wires up **only** the Proxmark's 15693/ICODE
   path — the device does far more (LF, 14443, MIFARE, iCLASS, Hitag, …); those are future
   work. libnfc/PN53x and PC/SC native 15693 are not wired (no native 15693 on PN532/533;
   the OMNIKEY driver exposes no transparent exchange).
+- `iclass_omnikey.py` — the OMNIKEY iCLASS transport used by `iclass.py`: the `0x42000C21`
+  escape (standard CLA 80) and the secured CLA-84 session (3DES-EDE2-CBC + single-DES-CBC-MAC,
+  public-domain KCUR reader session keys), ported from the holiman/loclass + ColdHeat
+  (`iclassified.c`) lineage. Uses pyscard directly (not `READER_*`); see TODO §20 for folding
+  it into the reader abstraction.
+- `loclass.py` — iCLASS/Picopass crypto + raw command-frame builders (the iClass cipher, MAC,
+  CRC16, standard + elite key diversification), ported from pm3's loclass and self-test-validated
+  offline (`python3 -m rfidiot.loclass`). Reader-agnostic; feeds both `iclass_omnikey.py` and a
+  future raw-frame PN53x/PN5180 iCLASS path. `load_keys()` reads `iclass_default_keys.dic` (the
+  genuinely-public default Kd/Kc auth keys, mirrored from pm3). The leaked HID 3DES *decryption*
+  key is NOT bundled — it stays machine-local in `~/.rfidiot/iclass_decryptionkey.bin` (user-supplied;
+  `.gitignore`-guarded), and `iclass.py DECRYPT` also takes it via `-k` / `$RFIDIOT_ICLASS_DECRYPTKEY`.
 - `pace.py` — PACE (ICAO 9303 Part 11) access protocol: ECDH with Generic Mapping,
   3DES-CBC/AES secure messaging. Reader-agnostic (drives an `rfidiot.card`); uses
   pycryptodome's `ECC` for the curve maths. `mrpkey.py` calls it on the `PACE` keyword.

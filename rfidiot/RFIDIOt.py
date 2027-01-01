@@ -219,15 +219,21 @@ class rfidiot:
                         hresult, _response = smartcard.scard.SCardControl(self.hcard, IOCTL_SMARTCARD_VENDOR_IFD_EXCHANGE, apdu)
                         if hresult != smartcard.scard.SCARD_S_SUCCESS:
                             print("Failed to control: " + smartcard.scard.SCardGetErrorMessage(hresult))
-                            if hresult == smartcard.scard.SCARD_E_NOT_TRANSACTED:
-                                # issue #23: direct reader (escape) commands on the
-                                # ACR122U PICC need CCID exchange authorised in libccid.
+                            if hresult in (smartcard.scard.SCARD_E_NOT_TRANSACTED,
+                                           smartcard.scard.SCARD_E_UNSUPPORTED_FEATURE):
+                                # issue #23: direct reader (escape) commands need CCID
+                                # exchange authorised in libccid (ACR122U PICC; OMNIKEY
+                                # 5321 iCLASS). "Transaction failed" = not authorised;
+                                # "Feature not supported" = libccid has no escape for this
+                                # reader (OMNIKEY contactless -> needs HID's ifdokccid).
                                 print("  This reader needs direct CCID escape commands enabled. Set")
                                 print("  ifdDriverOptions to 0x0001 (DRIVER_OPTION_CCID_EXCHANGE_AUTHORIZED)")
-                                print("  in the libccid Info.plist (on Linux usually /etc/libccid_Info.plist")
-                                print("  or /usr/lib/pcsc/drivers/ifd-ccid.bundle/Contents/Info.plist), then")
-                                print("  restart pcscd - or simply present a card so a normal transaction is")
-                                print("  used instead of the direct-control fallback.")
+                                print("  in the libccid Info.plist (usually /etc/libccid_Info.plist), then")
+                                print("  restart pcscd - if it is socket-activated, 'sudo pkill -x pcscd'")
+                                print("  forces a fresh config load. If it still says 'Feature not supported'")
+                                print("  libccid has no escape for this reader: e.g. the OMNIKEY 5321")
+                                print("  contactless/iCLASS needs HID's proprietary 'ifdokccid' driver. Or")
+                                print("  present a card so a normal transaction is used instead.")
                             sys.exit(True)
                     self.pcsc_atr = self.ListToHex(newstates[0][2])
                 if self.readersubtype == self.READER_ACS:
@@ -292,6 +298,19 @@ class rfidiot:
                     print("Proxmark: %s" % e)
                     sys.exit(True)
                 self.readername = self.proxmark.readername
+            # NXP PN5180 over an FT232H (pyftdi), register-level reader
+            elif self.readertype == self.READER_PN5180:
+                from . import pypn5180
+
+                # -l carries the pyftdi FTDI URL (default ftdi://ftdi:232h/1);
+                # a plain device path is passed through too
+                pn_url = self.NFCReader if isinstance(self.NFCReader, str) else (port or None)
+                try:
+                    self.pn5180 = pypn5180.PN5180(url=pn_url, debug=self.DEBUG, timeout=to)
+                except pypn5180.PN5180Error as e:
+                    print("PN5180: %s" % e)
+                    sys.exit(True)
+                self.readername = self.pn5180.readername
             # Andoid reader
             elif self.readertype == self.READER_ANDROID:
                 self.android = pyandroid.Android()
@@ -338,7 +357,7 @@ class rfidiot:
     #
     # MRPmrzu: Machine Readable Passport - Machine Readable Zone - Upper
     # MRPmrzl Machine Readable Passport - Machine Readable Zone - Lower
-    VERSION = "3.1q"
+    VERSION = "3.1s"
     # Reader types
     READER_ACG = 0x01
     READER_FROSCH = 0x02
@@ -352,7 +371,8 @@ class rfidiot:
     READER_ANDROID = 0x10
     READER_CHAMELEON = 0x11
     READER_TWN4 = 0x12
-    READER_PROXMARK = 0x13  # Proxmark3 (Iceman), via the pm3 client - ISO 15693/ICODE
+    READER_PN5180 = 0x13
+    READER_PROXMARK = 0x14  # Proxmark3 (Iceman), via the pm3 client - ISO 15693/ICODE
     # TAG related globals
     errorcode = ""
     binary = ""
@@ -1618,6 +1638,33 @@ class rfidiot:
                     print("TWN4 select error:", e)
                 return False
 
+        if self.readertype == self.READER_PN5180:
+            from . import pypn5180
+
+            if cardtype != "A":
+                if self.DEBUG:
+                    print("PN5180 back-end supports ISO 14443-A only (so far)")
+                return False
+            try:
+                tag = self.pn5180.select("A")
+            except pypn5180.PN5180Error as e:
+                self.errorcode = "PN00"
+                if self.DEBUG:
+                    print("PN5180 select error:", e)
+                return False
+            if not tag:
+                if self.DEBUG:
+                    print("No TAG present!")
+                return False
+            self.uid = tag.uid
+            self.tagtype = "ISO 14443A"
+            self.sens_res = tag.atqa
+            self.sel_res = tag.sak
+            self.atr = tag.ats
+            if self.DEBUG:
+                print("UID: " + self.uid)
+            return True
+
         if self.readertype == self.READER_ANDROID:
             try:
                 if self.DEBUG:
@@ -2162,6 +2209,23 @@ class rfidiot:
                     print("TWN4 APDU error:", e)
             if not ret:
                 self.errorcode = "TW00"
+                return False
+            self.data = result[0:-4]
+            self.errorcode = result[len(result) - 4 : len(result)]
+            if self.errorcode != self.ISO_OK:
+                return False
+            return True
+        if self.readertype == self.READER_PN5180:
+            if self.DEBUG:
+                print("In send_apdu - for PN5180:", cla + ins + p1 + p2 + lc + data + le)
+            try:
+                ret, result = self.pn5180.sendAPDU(cla + ins + p1 + p2 + lc + data + le, self.timeout)
+            except Exception as e:
+                ret = False
+                if self.DEBUG:
+                    print("PN5180 APDU error:", e)
+            if not ret:
+                self.errorcode = "PN00"
                 return False
             self.data = result[0:-4]
             self.errorcode = result[len(result) - 4 : len(result)]
@@ -3447,4 +3511,6 @@ class rfidiot:
             self.nfc.deconfigure()
         if self.readertype == self.READER_TWN4:
             self.twn4.close()
+        if self.readertype == self.READER_PN5180:
+            self.pn5180.close()
         sys.exit(False)

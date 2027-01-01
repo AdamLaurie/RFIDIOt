@@ -162,6 +162,14 @@ paths that can't be hardware-tested with the current SCL3711 (libnfc) setup.
 Survey of what ChAP.py could do that it doesn't yet. Work these one at a time,
 top to bottom.
 
+**[FIXED 2026-10-24, ChAP v3.1c]** the PSE record-reading loop (`ChAP.py` ~1963) only processed a
+record when the card answered READ RECORD (Le=00) with `6Cxx` (wrong-length retry); a card that
+returns the record data directly with `9000` was skipped, so PSE-advertised AIDs were missed (ChAP
+fell back to its built-in AID list). Now also processes a direct `9000`+data response (and skips
+empty-AID entries). Verified on the Elatec TWN4 (`ChAP.py -r ccid:003:091 -c`): a Debit Mastercard's
+PSE records parse directly (`AID found a0000000041010`) and the full read + cert chain
+(CA 1984 -> Issuer 1408 -> ICC 1024) completes. First seen on a contactless Visa Debit (1FD24605).
+
 1. **[DONE] Live card authentication (complete what `-c` starts).** `-c` now runs,
    after the cert chain, SDA + DDA/fDDA against the recovered keys:
    - **SDA** - `verify_sda()` recovers Signed Static Application Data (tag 93)
@@ -873,6 +881,26 @@ Remaining:
 - ACR122U (PN532) as the emulator via the direct-CCID path: not tried - note a raw
   7-bit REQA sent through that path wedges the ACR122U-WB-R until replugged.
 
+**Hardware now on hand - PN532 V3 module** (Hailege "PN532 NFC V3 Kit", Amazon B07YDG6X2V;
+bare NXP **PN532**, selectable I2C / SPI / HSU-UART, no USB). A *genuine PN532*, not the
+PN533/SCL3711, which unblocks several items above and elsewhere:
+- the **chip-side T=CL** emulation path in `pn532emulate` / `pn532mitm` (the chip runs the
+  ISO 14443-4 block protocol under easy framing, host just trades APDUs) - this needs a PN532
+  and could not be tested with the PN533 SCL3711 (see section 12 and the "why separate" note
+  below; `relayuid` only does Type 4 on the PN533 by running T=CL on the *host*).
+- a **PN532 real reader** whose `InListPassiveTarget` retries after a failed RATS (the
+  assumption behind `emulateuid` retry mode) - lets us test emulateuid/relayuid against a
+  non-ACR122U reader, and PN532-vs-PN533 emulator behaviour.
+- Transport: bare module, so drive it over **UART for libnfc** (`pn532_uart:` via a USB-UART
+  adapter - simplest), or over I2C/SPI using the **FT232H** already slated for the PN5180
+  (section 21). libnfc has `pn532_uart` / `pn532_i2c` / `pn532_spi` connstrings, so this may
+  need no new RFIDIOt back-end at all - just the right wiring + connstring.
+  **CONFIRMED (2026-10-23): no new back-end needed over UART.** The Hailege PN532 wired to a
+  USB-UART (`/dev/ttyUSB0`) opens as `-f pn532_uart:/dev/ttyUSB0` and runs the normal
+  READER_LIBNFC path - `rfidiot-cli IDENTIFY` initialised the reader and polled correctly.
+  So it's usable now for reading; next, use it as the **PN532 emulator** for the chip-side
+  T=CL paths in `pn532emulate`/`pn532mitm` (section 12) that the PN533 SCL3711 can't do.
+
 ### Why `emulateuid` stays separate from `pn532emulate` / `pn532mitm` (not a merge)
 They are two mutually exclusive modes of the PN53x target, not a feature flag:
 - `pn532emulate` / `pn532mitm`: the **chip** owns ISO 14443-3 (anticollision + CRC,
@@ -920,6 +948,24 @@ back - so a reader sees our UID and talks to the real card. This is the thing a 
   easy-framing Type 4 target); the ACR122U over `-f ccid` can't yet because its custom
   UID SELECT arrives as a bare `93` (unresolved - section 14). MIFARE Classic stays out
   of scope (Crypto1 not available in target mode).
+
+### relayuid full relay - HW-VERIFIED 2026-10-24 (SCL3711 emulator + PN532 victim + TWN4 card reader)
+- Full **EMV** relay (ChAP -c) and full **ePassport** relay (mrpkey BAC + DGs) both complete
+  end-to-end through the three readers: EMV cert chain + fDDA VERIFIED, passport BAC + DG reads OK.
+  Also the native-08 UID path verified via `random` (08+3 bytes) and a stub responder.
+- **Fixed a real bug (relayuid v0.1c):** response fragmentation used a fixed FRAG=240 and ignored
+  the victim's FSD. A libnfc PN532 victim RATSes FSDI 5 (FSD 64), so a 74 B SELECT-AID FCI (and the
+  176 B cert records) sent in one I-block overflowed it and the read stalled before GPO. relayuid now
+  parses the RATS FSDI and clamps response chaining to the victim's FSD (frag = FSD-3). The old
+  ACR122U-WB-R victim RATSes FSD 256, which is why the earlier full relay never tripped it.
+- **Rough edge (open):** the **native-08 path does not stop promptly on Ctrl-C/SIGINT** while blocked
+  in `initAsTarget` (the libnfc C call swallows the signal, exactly as emulateuid's old poll loop did).
+  Give the native relayuid path the same daemon-thread + `nfc_abort_command` treatment emulateuid now
+  uses (or arm in short chunks). Workaround: poke the victim with one poll so `initAsTarget` returns
+  and the pending SIGINT fires -> clean exit. NB SIGINT the *python* pid (not the bash wrapper); never
+  SIGTERM (wedges the PN533, needs a replug/power-cycle).
+- MIFARE Classic cannot be relayed (not T=CL; no Crypto1 in target mode; auth timing far exceeds a
+  host relay round-trip) - confirmed, not an open item.
 
 ## 18. DESFire random-UID 0x80/0x08 quirk in emulation/relay tools
 A DESFire card with random UID enabled (SetConfiguration, see section 1) returns a
@@ -971,7 +1017,331 @@ When an EV2/EV3 lands: add the 0x71/0x77 auth + TI/CmdCtr SM as a new `sm` schem
 `DESFire_Session` (the dispatch in df_apdu/df_send/df_read already branches on `sm`), then
 the key-set / transaction-MAC / proximity / SDM commands on top.
 
-## 20. ISO 15693 / NXP ICODE command set - **[built + hw-verified on Proxmark3 RDV4]**
+## 20. HID iCLASS / Picopass support in rfidiot-cli (port from libnfc `iclasstool`)
+Bring iCLASS (HID iCLASS / INSIDE Secure Picopass) functionality into RFIDIOt, as a new
+`ICLASS` command group in `rfidiot-cli.py` (same standalone-primitive style as `DESFIRE`/`MF`
+- each command does one thing, never auto-runs a dependency like select; see the cli-primitives
+rule). The reference implementation is **`iclasstool`** (in libnfc; written by Adam Laurie) -
+port its command set and crypto, crediting it in the source as we credited libfreefare for DESFire.
+
+Protocol / transport:
+- iCLASS is a 13.56 MHz Picopass card: ISO 15693-style framing with its own anticollision and
+  command set, NOT the ISO 14443-A/B path the other tools use. A PN53x over libnfc can drive it
+  (that is how `iclasstool` works); `rfidiot/pynfc.py` needs the iCLASS transceive primitive
+  (the right modulation/framing to send raw Picopass frames and get the answer, CRC16 as iCLASS
+  uses it). Decide how it surfaces in `RFIDIOt.py` (likely a new reader method behind a
+  `READER_LIBNFC` branch, as with the other raw paths).
+- It should also work on any **PN5xx reader we have register-level control over** (e.g. a PN5180,
+  or a PN512/PN53x driven by raw register access): iCLASS just needs the RF analogue/framing
+  registers set for the Picopass modulation (subcarrier, bit rate, coding) and then raw frame
+  transceive with iCLASS CRC16. So the iCLASS primitive should be factored so it can sit on any
+  such back-end, not only libnfc - the register-poke path is the general route when a reader does
+  not expose iCLASS directly. (No PN5180 RFIDIOt back-end exists yet; tie this in if/when one lands.)
+- Card lifecycle commands to port: ACTALL / ACT, IDENTIFY (ASNB/anticollision), SELECT (get the
+  card serial / CSN), READCHECK, CHECK (the authenticate step), READ (block), UPDATE (write block),
+  PAGESEL for the 16k/8-page cards. Config/app areas: the HID config block, the key/epurse blocks.
+
+Crypto / keys (the hard part - from `iclasstool`):
+- Legacy iCLASS: the proprietary iCLASS cipher with the HID master key, Kd (debit/standard
+  area) and Kc (credit), **key diversification** per CSN, and the **elite / high-security**
+  ("custom key") variant. Port the diversification + the CHECK (authenticate) MAC exactly as
+  `iclasstool` does it.
+- iCLASS SE / SR / SEOS are a different (AES / Secure Element) generation - scope them separately;
+  start with legacy iCLASS + Picopass, note SE/SR/SEOS as follow-up (like the DESFire EV2/EV3 split).
+- Never commit real site/HID keys or captured card data (same rule as passport MRZ / EMV PANs).
+
+Suggested shape: `ICLASS IDENTIFY | SELECT | READCHECK | CHECK <key> | READ <blk> | UPDATE <blk> <data>
+| DUMP | KEYDIV <csn>`, with per-command help (the `COMMAND_HELP` system). Needs an iCLASS card +
+a PN53x (or the PN5180, section 21) to verify; add a hardware-verification entry to section 3 when porting.
+
+Target use-case: **read the enrolled fingerprint template(s) off an iCLASS fingerprint-reader ID
+card** (biometric access-control systems store the fingerprint minutiae/template in the iCLASS
+app area). Once authenticated READ of the app1/app2 blocks works (stage 3), dump those blocks and
+decode the template container. The template is bigger than one 8-byte block, so this exercises
+multi-block reads and (on 16K/32K cards) PAGESEL for app2 - note the vendor template format is
+proprietary and will need identifying from a known card.
+
+### Authoritative corrections from the pm3 comparison (2026-10-24) - port pm3, not nfc-iclass
+Compared nfc-iclass against the pm3 fork (/home/addy/work/private_pm3); pm3 is field-proven. Adopt
+pm3's behaviour where they differ:
+- **CRC**: nfc-iclass's CRC is WRONG for multi-byte coverage (its ~/byte-swap/^0xBC3 formula only
+  coincides with the real CRC for a single byte, which is why only its single-byte READ worked). Use
+  pm3 `crc16_iclass`: poly 0x1021 (reflected 0x8408), **init 0x4807**, refin/refout true, **no
+  xorout**, appended **little-endian**, computed over the bytes AFTER the command byte. Verified by
+  compiling pm3's crc16.c: block byte 0x01 -> FA22 (both agree); 9x0x11 -> pm3 B24A vs nfc D344 (differ).
+- **Command opcodes** (pm3 protocols.h): HALT 0x0, SELECT 0x81, PAGESEL 0x84, CHECK 0x05, READ4 0x06,
+  UPDATE 0x87, READCHECK 0x88 (debit)/0x18 (credit), ACTALL 0x0A, READ/IDENTIFY 0x0C, ACT 0x0E,
+  ANTICOLL 0x0F. Reader handshake: ACTALL(0A) -> IDENTIFY(0C 00 + CRC 7333) -> SELECT(0x81 + 8 CSN)
+  -> READ conf blk1 (0C 01 FA22) -> READ AIA blk5 -> READCHECK(88/18 blk2)->8-byte e-purse.
+- **A raw-frame port must do its OWN ACTALL/IDENTIFY/SELECT handshake** - nfc-iclass offloads it to
+  libnfc's NMT_ISO14443BICLASS mode (which is exactly the path giving -20 RF errors on our PN532-over-
+  UART, and -6 timeout on the SCL3711/PN533 which can't modulate iClass at all). Don't rely on the
+  reader's built-in iclass mode; drive raw frames (InCommunicateThru / register-level on the PN5180).
+- **Auth**: CHECK = [0x05][nR=00000000][readerMAC(4)] (9 B, nR=0); reader MAC over cc||nR. Keytype
+  0x88/0x18. pm3 doesn't verify the returned TMAC (relies on NAK); nfc's extra TMAC check is harmless
+  while nR=0.
+- **UPDATE bug in nfc-iclass**: it ALWAYS does MAC then appends a CRC -> 16-byte frame. For a SECURE
+  tag the frame must be [0x87][block][8 data][4 MAC] = 14 B, NO CRC (this spurious CRC is almost
+  certainly nfc's unexplained "UPDATE doesn't work", its own TODO). Only NON-secure/perso tags use
+  [0x87][block][8 data][2 CRC], no MAC. Never append a CRC after a MAC.
+- **Crypto**: port pm3's loclass (client/src/loclass/ ikeys.c + cipher.c incl. doMAC_N; cipherutils.c)
+  - same holiman/loclass lineage as AdamLaurie/loclass but maintained and complete. Ship pm3's
+  self-test vectors to validate: testMAC (div_key E033CA419AEE43F9, cc_nr FE FF.., MAC 1D49C9DA) and
+  doKeyTests. Default debit key AE A6 84 A6 DA B2 32 78.
+- **Extras to add as budget allows**: per-command retries + strict length checks; READ4 (4 blocks at
+  once); PAGESEL for AA2/16K/32K (nfc can't reach app2/second book); real two-stage e-purse credit
+  (DEAD code in nfc); SE/SR/SEOS + SIO/PACS parsing; default/elite key dictionaries.
+
+### Progress (2026-10-24, in progress)
+- **CRYPTO DONE + self-test-validated offline** (`rfidiot/loclass.py`, `python3 -m rfidiot.loclass`):
+  the iClass cipher + MAC (doMAC/doMAC_N/doReaderMAC), CRC16, standard key diversification
+  (hash0 + DES), and ELITE diversification (permutekey/hash1/hash2/divkey_elite). All match pm3's
+  vectors: MAC 1D49C9DA, CRC 0C007333/0C01FA22, hash0 x5, DES D6AD3CA619659E6B, permutekey
+  8A0DB988BBA790EA, the HS key table. The hard part is finished without a card. Ported from pm3's
+  loclass (holiman/loclass lineage), credited in the source.
+- **Raw-frame read+auth layer DONE + HW-VERIFIED on a PN532 (2026-10-24)** - `pynfc` gained
+  `iclass_transceive` + `iclass_readblock` / `iclass_readcheck` / `iclass_check` / `iclass_authenticate`
+  (loclass frames over `nfc_initiator_transceive_bytes`, as nfc-iclass does, but with loclass's CORRECT
+  CRC). `iclass.py -f <dev>` selects a `LibnfcIClass` backend: selectICLASS -> read public blocks; for app
+  blocks it diversifies each public default key (loclass.diversifyKey, CSN reversed) and does
+  READCHECK->doReaderMAC->CHECK. **Verified end-to-end**: `iclass.py -f pn532_uart:/dev/ttyUSB0 DUMP`
+  read the full card (public + authenticated HID app, identical to the OMNIKEY), and `DECRYPT` decoded the
+  PACS/Wiegand - auth uses OUR loclass diversification of the public default Kd (no reader key slot). This
+  proves loclass's cipher/MAC/diversification against a real card.
+- **`rfidiot-cli` ICLASS group DONE + HW-VERIFIED, BOTH backends (2026-10-24)** - standalone primitives
+  (no auto-SELECT): `ICLASS SELECT | READ <blk> | DUMP | AUTH ... | DECRYPT`, chained in one run.
+  Dispatches on reader type: **libnfc** (`-f`, card.nfc.iclass_*, host-side loclass; AUTH
+  `[DEBIT|CREDIT] [ALL|<16hex>]` diversifies the default Kd) and **OMNIKEY** (`-r`, PC/SC escape via
+  `card.pcsc_connection.control(0x42000C21,...)` + the secured session; AUTH `[SLOT <hex>]`, default slot
+  0x21). OmnikeyIClass refactored to take a `control_fn` so it runs on rfidiot-cli's existing connection
+  (no own PC/SC context); the OMNIKEY instance + CSN are stashed on `card` for the run. Live-verified on
+  BOTH backends: PN532 (`-f`) and OMNIKEY (`-r 1`) each do SELECT/AUTH/READ/DUMP/DECRYPT and decode the
+  PACS/Wiegand. (OMNIKEY reads ~one secured session per physical card placement - re-present between runs.)
+  rfidiot-cli -> v3.1j. Still to add: UPDATE/write, PAGESEL for 16K/32K, elite-key attempts.
+- `pynfc.selectICLASS` does Type-B-wake-then-iClass (correct, matches nfc-iclass). **Reader caveat**:
+  iClass needs a reader that can modulate it. The SCL3711/PN533 CANNOT (select = -6 NFC_ETIMEOUT); the
+  FIRST Hailege PN532 module also couldn't (dud/clone - 14443A worked, iClass -6 on 15+ tries). A
+  **second PN532 module works** (on pn532_uart:/dev/ttyUSB0) - NB these modules have an interface-mode
+  DIP switch: set it to **UART/HSU** or libnfc can't even open it (`pn53x_check_communication error`).
+  The PN5180 (TODO §21) remains the natural register-level iClass reader for when more RF control is needed.
+
+### OMNIKEY CardMan 5321 path - **WORKING / HW-VERIFIED 2026-10-24** (`iclass.py` + `rfidiot/iclass_omnikey.py`)
+The test card is legacy iCLASS "DL" (dual-tech; CSN/credential redacted - real captured card data is not
+committed, same rule as passport MRZs / EMV PANs). Only the
+OMNIKEY reads it (SCL3711/PN533 can't modulate iCLASS, PN532-over-UART coupling marginal). iCLASS on the
+OMNIKEY is NOT plain PC/SC (FF-storage cmds are MIFARE-only -> 6981) - it needs the proprietary
+SCardCLICCTransmit escape. Reverse-engineered the modern-driver form and implemented it in Python (no
+libsyncapi, no 32-bit, no sudo). See memory [[iclass-port]].
+- Driver: **HID `ifdokccid` 4.3.x** must own the reader (deconflict libccid: remove 076b:5321 from
+  ifd-ccid's Info.plist so ifdokccid claims it); pcscd running. libccid has no escape for this reader.
+- **Escape transport (WORKING)**: `SCardControl(0x42000C21, buf)` where
+  `buf = [0xF7] + len(apdu) as 8-byte little-endian + apdu`, zero-padded to **263** bytes (0x107).
+  (This is what HID's 64-bit libsyncapi 1.0.1 sends; ULONG is 8 bytes on LP64, hence the 8-byte length -
+  the earlier 5-byte `[0xF7,len,0,0,0]` form and control code 0x42000001 were WRONG and gave "Feature not
+  supported".) Reply = `<data><SW1><SW2>`. Done from pyscard in 64-bit Python.
+- Commands: Select Page 80/84 A6 (P2 04/08/0C -> CSN/config/AIA directly); Authenticate 84 88 (P2=key
+  slot); Read 80/84 B0 (P1 blk MSB, P2 LSB, Le 08). CLA 80 = plain (public blocks); CLA 84 = secured
+  (3DES-EDE2-CBC + single-DES-CBC-MAC) - **mandatory for READ of the HID application**.
+- **Secured read flow (WORKING)**: reset card -> Manage Session `84 72 00 01 08 00*8` -> Authenticate
+  `84 88 00 21 00` (reader slot 0x21 = pre-loaded default HID Kd) -> Read `84 B0 00 <blk> 00 08`.
+  **Do NOT re-Manage-Session after Authenticate** (that desyncs the session -> 6982). Secured wrapping
+  ported from ColdHeat `SCardCLICCTransmitS`; public-domain KCUR session keys: read
+  `A596154AB73CD8941F5678F5E3F1DF73`, read/write `B497CA728A8066DAC32E5B858C2C7028`.
+- **Verified**: `iclass.py DUMP` read the whole 2K card incl. the secured HID app - blk0 CSN, blk1 config,
+  blk2 e-purse, blk3/4 Kd/Kc (FF), blk5 AIA, blk6 HID app header, blk7-9 the encrypted HID credential,
+  rest FF (real block values redacted - captured card data). `iclass.py DECRYPT` then 3DES-decrypts blk7
+  and decodes the PACS/Wiegand (facility + card number) - validated on the real credential. Commands:
+  `iclass.py IDENTIFY|DUMP [start end]|READ <blk>|DECRYPT|... SLOT <hex>`. HARDWARE: OMNIKEY CardMan 5321
+  (076b:5321) contactless slot,
+  ifdokccid 4.3.3, legacy iCLASS 2K card.
+- **Quirk**: after a secured session the card's RF session desyncs (every cmd, even standard, -> 6982);
+  a software power-cycle (UNPOWER+reconnect) doesn't always clear it - **physically remove/re-present the
+  card** (or replug the reader) to recover. Documented in the tool `-h` and module docstring.
+- **Fingerprint-reader card finding**: this is a standard HID access **credential** card (2K), NOT a
+  fingerprint-template store - 2K is far too small for a template; biometric readers keep templates in
+  their own DB keyed by the credential in blk6-9. (So the original "read the fingerprint off the card"
+  use-case doesn't apply to a 2K credential card; a template would live on a 16K/32K card in app2.)
+
+Remaining / follow-ups:
+- **DONE**: `iclass.py DECRYPT` 3DES-decrypts the app1 credential (blk6-0x12) and decodes PACS/Wiegand
+  (H10301 26-bit, Corporate 1000 35-bit, H10304 37-bit; raw bits otherwise). Crypto + decode validated by
+  round-trip (synthetic FC=123/CN=45678). The 16-byte HID transport key is NOT shipped (same rule as
+  passport MRZs) - supply via `-k <32hex>`, `$RFIDIOT_ICLASS_DECRYPTKEY`, or
+  `~/.rfidiot/iclass_decryptionkey.bin` (pm3 name/location). NOT yet run against the real card (needs the
+  key + a fresh card placement). Software card-reset is a dead end (MS stays SW=0000 after fresh PC/SC
+  context, RF-control escapes c08/c0d, UNPOWER/EJECT/RESET) - a physical cycle per secured session is
+  required; retest DECRYPT live once a key is on hand.
+- **Keys** (added 2026-10-24): `rfidiot/iclass_default_keys.dic` bundles the GENUINELY-PUBLIC iCLASS
+  default AUTH keys (default Kd `AEA684A6DAB23278`, PicoPass/SAGEM/loclass-demo keys etc., mirrored from
+  pm3's open `iclass_default_keys.dic`); load via `rfidiot.loclass.load_keys()`. These are for the
+  raw-frame/loclass path (the OMNIKEY path auths from slot 0x21). NOT bundled (per the no-keys rule and
+  matching pm3): the big elite-key collection, and the leaked HID 3DES **decryption** key - the latter is
+  machine-local only (`~/.rfidiot/iclass_decryptionkey.bin`, user-supplied; `.gitignore` guards it). See
+  `~/.rfidiot/README.txt`.
+- Load Key (84 82) to push a **loclass-diversified** custom key into a reader slot for non-default-key
+  cards (the loclass crypto + `load_keys()` dictionary are ready); currently only the default-key
+  slot 0x21 is wired.
+- 16K/32K cards: PAGESEL (84 A6 with page/book) for app2 - needed for larger app areas / templates.
+- Deeper integration: fold the escape + secured session into the RFIDIOt reader abstraction
+  (`self.pcsc_connection.control(0x42000C21, ...)` on the READER_OMNIKEY path) and expose as
+  `rfidiot-cli` ICLASS commands, so it shares reader selection with the rest of the toolkit. Currently
+  `iclass.py`/`iclass_omnikey.py` auto-find the OMNIKEY contactless slot standalone.
+- The raw-frame PN53x/PN5180 path (above) is still the dependency-free route for readers we have register
+  control over; the loclass command-frame builders are ready for it.
+
+## 21. NXP PN5180 reader back-end (`READER_PN5180`) - **hardware on hand**
+Add the NXP **PN5180** as a supported reader. The PN5180 is a high-performance NFC frontend
+(ISO 14443-A/B to 848 kbit/s, ISO 15693 / ICODE, ISO 18092 / FeliCa) controlled at the
+register level over **SPI** (with a BUSY line) - not USB CDC like the TWN4/Chameleon. Because we
+drive its RF registers directly, it is the natural home for the iCLASS / Picopass work in
+section 20 (iCLASS needs custom RF framing registers, which the PN5180 exposes). A reader is on
+hand to develop against.
+
+Shape (mirror `rfidiot/pytwn4.py` / `pychameleon.py`):
+- New `rfidiot/pypn5180.py` with the PN5180 instruction set: `WRITE_REGISTER` /
+  `WRITE_REGISTER_OR_MASK` / `WRITE_REGISTER_AND_MASK`, `READ_REGISTER`, `WRITE_EEPROM` /
+  `READ_EEPROM`, `LOAD_RF_CONFIG`, `RF_ON` / `RF_OFF`, `SEND_DATA` / `READ_DATA`,
+  `SWITCH_MODE`, `MIFARE_AUTHENTICATE`. Poll BUSY between transfers.
+- New reader-type constant `READER_PN5180` in `RFIDIOt.py`, with dispatch branches for
+  select / APDU / transceive (as the other reader types). `LoadRFConfig` picks the TX/RX
+  config per protocol from EEPROM; for protocols without a stock config (iCLASS/Picopass)
+  set the registers by hand - the general register-control route noted in section 20.
+- Transport: the board on hand (RAKSTORE/generic PN5180, Amazon B0C1SXFG8Z) is a **bare SPI
+  module, no onboard USB** - the standard PN5180 header (RST, NSS/CS, MOSI, MISO, SCK, BUSY,
+  GPIO, IRQ, AUX, 5V, 3V3, GND), 5V supply with on-board 3.3 V logic. **Chosen host route:
+  an FT232H USB bridge driven by `pyftdi`** (MPSSE), on the current Linux dev host (no GPIO
+  header of its own). Details for the back-end:
+    - SPI via `pyftdi.spi.SpiController` on the FT232H MPSSE pins: SCK=ADBUS0, MOSI=ADBUS1,
+      MISO=ADBUS2, NSS/CS=ADBUS3 (a `SpiController` CS line). PN5180 SPI mode 0, MSB-first;
+      the PN5180 wants NSS to frame each command AND each response as a separate transfer with
+      BUSY low at the start - so drive NSS deliberately around the BUSY handshake rather than
+      relying on per-byte auto-CS.
+    - GPIO via the FT232H's remaining pins (`pyftdi.gpio` / the SpiController's GPIO port):
+      **BUSY** (input, poll - must be low before a command and read the response only after it
+      goes low→high→low per the PN5180 flow), **RST** (output, active low), optionally **IRQ**
+      and the board **GPIO/AUX**. Fix a pin map (e.g. BUSY=ADBUS4, RST=ADBUS5, IRQ=ADBUS6).
+    - `pyftdi` is an optional, lazily-imported dep (like pyserial); needs libusb + an FT232H
+      udev rule for non-root (document in `linux/`, as with the PN53x blacklist/udev rule).
+    - Selection: `-l` / a connstring carries the FTDI URL (e.g. `ftdi://ftdi:232h/1`) and, if
+      not fixed in the driver, the GPIO pin map.
+  (A Linux `spidev` + GPIO route on an SBC is the obvious alternative if an FT232H isn't to
+  hand, but FT232H/pyftdi is the one to build.)
+
+Scope / order:
+1. Bring-up: open, reset, read the firmware/EEPROM version, RF on/off.
+2. ISO 14443-A: REQA/anticollision/select, RATS + T=CL, so IDENTIFY / APDU / ChAP / mrpkey work.
+3. ISO 15693 and then iCLASS / Picopass (section 20) via custom RF config.
+4. ISO 14443-B; MIFARE Classic via `MIFARE_AUTHENTICATE`.
+- Card-emulation (target) mode is secondary: the PN5180 is primarily a reader, and its AutoColl
+  has the same hard-wired first-UID-byte limit noted for emulation in section 17 / the emulation
+  notes - treat emulation as a later, separate step if at all.
+- Add a hardware-verification entry to section 3 as each layer comes up.
+
+### Bring-up log (2026-10-25) - FT232H wired to a PN5180 board; BLOCKED on the board, not the code
+Wired an FT232H (0403:6014) to a generic PN5180 board (header: +5 +3.3 RST NSS MOSI MISO SCK BUSY GND GPIO
+IRQ AUX REQ) per the pin map (SCK=AD0 MOSI=AD1 MISO=AD2 NSS=AD3 BUSY=AD4 RST=AD5). The board **never answered
+SPI** (all reads 0xFF) despite exhaustively verifying everything on our side. Findings worth keeping:
+- **FT232H SPI engine is GOOD** - a jumper AD1<->AD2 + full-duplex `port.exchange(pat, duplex=True)` echoes
+  every pattern. (NB a half-duplex `exchange(out, readlen)` does NOT echo a loopback - use duplex=True.)
+- **pyftdi SpiController GPIO quirk (FIXED in pypn5180.py)**: putting an INPUT pin (BUSY/AD4) in the GPIO
+  `set_direction` mask makes its read come back stuck-high; only put the OUTPUT (RST) in the mask and read
+  BUSY as an unmanaged pin. This caused the first "BUSY stuck high".
+- **RST drive over the SpiController GPIO (AD5) is unreliable** - the write didn't reliably pull AD5, so the
+  PN5180 sat in reset (RST measured 0.2 V) and returned all-FF. Tying RST high (->3.2 V) released it (BUSY
+  idle low). Recommend a hardware pull-up / tie-high on RST, or driving it from a dedicated FTDI GPIO, not
+  the shared SpiController port. Code comment added in reset().
+- **Power**: the board needs a real 3.3 V rail. Feeding only signal lines gives a ~2.9 V phantom (I/O ESD
+  diodes) and nothing works; feed +5 into the board reg or +3.3 direct (with COMMON GROUND - that was an
+  early miss) for ~3.2-3.3 V.
+- **Still 0xFF after** all of: RST tied high, both MOSI/MISO orientations, all 4 SPI modes, 50k-1M Hz,
+  continuity beeping on all four SPI lines. A **short during wiring knocked the FT232H off the USB bus once**
+  - that event may well have damaged the PN5180's SPI (chip still draws power / idles BUSY but the interface
+  is dead), or the board is a dud. **Needs a known-good PN5180 board** to continue; the scaffold + FT232H
+  SPI are proven, so a working board should enumerate (version read) quickly.
+- iCLASS does NOT depend on this: it's working via the PN532 (-f) and OMNIKEY (-r) already. PN5180 is an
+  extra back-end / the register-level RF route.
+- **CODE VINDICATED (2026-10-25)**: ran the known-good reference driver **captainbeeheart/pypn5180** (its
+  HAL uses pyftdi SpiController, full-duplex exchange, a 5ms delay instead of BUSY, and - tellingly - NO
+  software reset) directly against this board, patched only for the FT232H URL (ftdi://ftdi:232h/1) +
+  Py3.14 `is`->`==`. It returns the **IDENTICAL all-0xFFFF** - plain and after a reset pulse, at 50k and
+  1M Hz. Two independent drivers behaving the same => the fault is the **board/reset, not our pypn5180.py**.
+  (We'd already copied its full-duplex read into ours.) The reference's own fix for this exact symptom is
+  its Issue #2: a **MANUAL reset-pin pulse** made the version read valid - software reset over FT232H is
+  unreliable in BOTH drivers. So to finish: a **known-good PN5180** (this one likely died from the wiring
+  short) wired with a **hardware RST pull-up** so a reset can actually be delivered (software AD5 reset via
+  the SpiController GPIO did not take), or a manual RST pulse on a live board.
+
+
+## 22. PN532 over SPI via FT232H/pyftdi (`READER_PN532SPI`) - **hardware on hand**
+The generic PN532 breakout modules (the working Hailege one, section 20's reader notes) expose
+**SPI** as well as UART/I2C, selected by the on-board interface DIP switch (UART/HSU = the mode we
+drive today over `pn532_uart:/dev/ttyUSB0`). Add a PN532-over-SPI back-end driven from a PC through
+an **FT232H + pyftdi**, sharing the exact SPI/GPIO plumbing being built for the PN5180 (section 21) -
+so one FT232H can drive either chip. This gives a second, UART-adapter-free way to reach the PN532
+(the one that *can* modulate iCLASS), and - because it is still a PN532 - it inherits the libnfc-free
+raw-frame iCLASS path (`pynfc.iclass_*` / section 20) and the emulation/relay capabilities.
+
+Why it is NOT just "libnfc over SPI": libnfc's `pn532_spi` driver wants a kernel `spidev` (an SBC
+like a Pi), not an FT232H on a PC. So this is a native back-end that speaks the **PN532 host command
+protocol directly over pyftdi SPI** (the same commands the `pynfc.CCIDDev` raw path already issues -
+GetFirmwareVersion 0x02, SAMConfiguration 0x14, InListPassiveTarget 0x4A, InDataExchange 0x40,
+InCommunicateThru 0x42, RFConfiguration 0x32), not through libnfc.
+
+Shape (mirror `pypn5180.py`; factor the shared FT232H bits out of it):
+- Factor a small **`pyftdi` SPI+GPIO helper** out of `pypn5180.py` (open the FTDI URL, a SpiController
+  port, the GPIO port) and reuse it here, so PN5180 and PN532-SPI share one FT232H abstraction.
+- New `rfidiot/pypn532spi.py` with the **PN532 SPI link layer**. Gotchas to get right:
+  - **Bit order is LSB-first** on the PN532 SPI bus (the classic PN532-SPI trap) - either ask pyftdi
+    for LSB-first or bit-reverse every byte in software.
+  - **SPI status/data framing**: lead each transfer with the SPI command byte - `0x01` data-write,
+    `0x02` status-read (poll bit0 = ready), `0x03` data-read - wrapping the normal PN532 frame
+    (`00 00 FF LEN LCS TFI=D4 CMD ... DCS 00`). Handle the 6-byte **ACK** frame and the ready poll
+    (SPI has no IRQ wait like UART; poll status, or use the IRQ GPIO if wired).
+  - Pin map on the FT232H: SPI on AD0-AD3 (SCK/MOSI/MISO/CS) + optional **IRQ** on a spare GPIO;
+    PN532 at 3V3 logic. (SPI mode 0.)
+- New `READER_PN532SPI` constant + dispatch in `RFIDIOt.py` (select / APDU / transceive / the iCLASS
+  `iclass_*` transceive), selected like the PN5180 (`-R READER_PN532SPI`, FTDI URL via `-l`, e.g.
+  `ftdi://ftdi:232h/1`; or a `pn532_spi:ftdi://...` connstring).
+- Reuse the existing PN532 raw-command helpers where possible (the `CCIDDev._pn532` command builder in
+  `pynfc` already frames PN532 host commands for the CCID path - lift/share the framing, swap the
+  transport for pyftdi SPI).
+Scope/order: bring-up (GetFirmwareVersion over SPI) -> SAMConfiguration -> InListPassiveTarget (14443-A
+IDENTIFY) -> InDataExchange/InCommunicateThru (APDUs, T=CL) -> iCLASS via the raw-frame path.
+Add a hardware-verification entry to section 3 when it comes up.
+
+
+## 23. iCLASS relay (relayuid-style split, but NOT on a PN53x)
+Relay an iCLASS/Picopass card the way `relayuid.py` (section 17a) relays EMV/ePassport: a fake card
+presented to a victim reader transparently forwards its commands to a real card elsewhere and returns
+the real card's answers. iCLASS auth is a challenge-response (ACTALL -> IDENTIFY -> SELECT -> READCHECK
+-> card e-purse challenge -> CHECK with reader MAC -> READ), so a transparent relay works **without the
+keys** - the classic relay / mafia-fraud, and the whole point when the card uses elite/custom keys you
+can't clone. Legacy iCLASS has no strong anti-relay timing, so socket latency should be tolerable.
+
+**Half of it already exists**: the card-reading end. `pynfc.iclass_*` (+ the OMNIKEY escape) and the
+`loclass` frame builders (cmd_actall/identify/select/readcheck/check/read/update) are exactly what the
+"card end" forwards.
+
+**The blocker is the emulator end**: unlike relayuid, the PN53x CANNOT be the fake card here - iCLASS is
+NOT ISO 14443, it is an ISO 15693-family modulation with its own anticollision, and the PN53x AutoColl /
+target mode is 14443-A (+ FeliCa/DEP) only. The PN5180's card/target mode is 14443/ISO-DEP too. So the
+fake-card endpoint needs **iCLASS card-emulation hardware - a Proxmark3 (`hf iclass sim`)** or equivalent.
+
+Shape (mirror relayuid's split): 
+- **Card end** = our PN532 (`pn532_uart`/future `pn532_spi`) or OMNIKEY running the `iclass_*` reads,
+  with a socket agent (like relayuid's `-S <port>`) that accepts raw iCLASS command frames and returns
+  the real card's replies.
+- **Emulator end** = a Proxmark3 in iCLASS sim mode, relaying the reader's frames over the socket to the
+  card end (needs a pm3 sim/relay mode or a small bridge on the pm3 client).
+- Transparent frame relay (no crypto): ACTALL/IDENTIFY/SELECT/READCHECK/CHECK/READ/UPDATE pass straight
+  through; the CSN the emulator advertises must match the real card (diversification is tied to it).
+
+NB for KNOWN-key cards (default/elite we hold) a relay is unnecessary - just read + clone/emulate the
+credential (dump PACS -> blank iCLASS, or pm3 `hf iclass sim`). Relay's value is the key-less case.
+Scope this as a later item; it depends on an iCLASS-capable emulator (pm3), which the PN53x/PN5180 are
+not. Add a hardware-verification entry to section 3 if/when built.
+
+## 24. ISO 15693 / NXP ICODE command set - **[built + hw-verified on Proxmark3 RDV4]**
 Verified on a Proxmark3 RDV4 (latest Iceman) against an ICODE SLIX2: INVENTORY, INFO,
 READ (single + multiple), DUMP, SECURITY, WRITE (addressed; reversible test), and
 SIGNATURE with **originality verification** (ECDSA/secp128r1 against NXP's public key -
@@ -1025,7 +1395,7 @@ Verification / follow-ups (need the hardware):
   `hf iclass ...`) would let the back-end serve the 14443/7816/MIFARE/LF tools too - a
   sizeable but natural follow-on now the client-transport plumbing exists.
 
-## 21. PC/SC OMNIKEY (CardMan 5321) retrofits
+## 25. PC/SC OMNIKEY (CardMan 5321) retrofits
 Issues found while bringing up the ISO 15693 work on the OMNIKEY 5321; deferred
 here rather than fixed inline.
 - **Direct-CCID `select()` crash without pyscard - [DONE, verify/commit]**: the raw
@@ -1034,7 +1404,7 @@ here rather than fixed inline.
   `smartcard.Exceptions.*`), so it `NameError`ed when pyscard wasn't installed - exactly
   the config that path is meant to serve. Fixed by aliasing the pyscard exception classes
   (with no-pyscard fallbacks) and gating `_pcsc_wait_present()` on `ccid_spec is None`
-  (VERSION 3.1q). Confirm it's committed with a regression note.
+  (VERSION 3.1s). Confirm it's committed with a regression note.
 - **Native ISO 15693 commands are unreachable on the 5321**: the HID `ifdokccid`
   contactless driver exposes only the PC/SC storage-card abstraction (UID via `FF CA`,
   Read/Write Single Block via `FF B0`/`FF D6`). PC/SC v2 Part 3 **transparent session**
