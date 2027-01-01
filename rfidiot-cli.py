@@ -329,6 +329,23 @@ if chelp or len(sys.argv) == 1:
     print("        AUTH [SLOT <hex>]                               OMNIKEY = reader key slot (default 0x21)")
     print("        DECRYPT                                         3DES-decrypt credential + decode PACS/Wiegand")
     print("     IDENTIFY                                         Show TAG type")
+    print("     ISO15693 <COMMAND> [<ARGS> ... ]                 ISO 15693 + NXP ICODE native commands (alias ICODE).")
+    print("                                                      Native commands need -R READER_PROXMARK; block")
+    print("                                                      READ/WRITE/DUMP also work on a PC/SC reader (-r).")
+    print("                                                      `ISO15693 <COMMAND> ?` for per-command help.")
+    print("        INFO                                            Get System Information (DSFID/AFI/mem size/IC ref)")
+    print("        INVENTORY                                       Anticollision - show a vicinity tag's UID")
+    print("        DUMP [<FIRST> <LAST>]                           Read + show all (or a range of) blocks")
+    print("        READ <BLOCK> [<COUNT>] / WRITE <BLOCK> <HEX>    Read/write blocks (hex block numbers)")
+    print("        LOCK <BLOCK> / SECURITY <FIRST> <COUNT>         Lock a block / show the block lock map")
+    print("        WRITEAFI|WRITEDSFID <HEX> / LOCKAFI|LOCKDSFID   AFI/DSFID write + lock")
+    print("        SELECT / RESET / QUIET                          Select / Reset to Ready / Stay Quiet")
+    print("        EAS / SETEAS / RESETEAS / LOCKEAS               ICODE Electronic Article Surveillance (anti-theft)")
+    print("        WRITEEASID <HEX> / NXPINFO                       ICODE EAS ID / NXP system information")
+    print("        SIGNATURE                                       Read originality signature (SLIX2/ICODE DNA)")
+    print("        RANDOM / PRIVACY / DESTROY CONFIRM              SLIX2 password-handshake/privacy/kill")
+    print("        RAW <HEX> [NOCRC] / CUSTOM <CMD> [<HEX>]        Send an arbitrary frame / NXP custom command")
+    print("        SELFTEST / DECODE <HEX>                         Offline: frame-builder self-test / decode a response")
     print("     MF <COMMAND> [<ARGS> ... ]                       Mifare commands:")
     print('        AUTH <"A|B"> <BLOCK>                            Authenticate with KEY A or B (future authentications')
     print("                                                        are automated)")
@@ -367,14 +384,9 @@ if chelp or len(sys.argv) == 1:
     print("       rfidiot-cli.py select mf key a 112233445566 mf auth a 0 mf clone FFFFFFFFFFFF")
     sys.exit(True)
 
-try:
-    card = rfidiot.card
-except Exception as e:
-    print("Couldn't open reader! (%s)" % e)
-    sys.exit(True)
-
-print()
-card.info("rfidiot-cli v3.1j")
+# NB: the reader (rfidiot.card, whose first access opens the hardware) is opened
+# just before the main loop - AFTER the help short-circuit there - so that
+# `<command> ?` and `HELP ...` print help without needing a reader attached.
 
 # globals
 Mifare_Key = None
@@ -511,6 +523,46 @@ COMMAND_HELP = {
     "SELECT": "SELECT\n  Select (activate) the tag in the field. Run this before most other commands.",
     "WAIT": "WAIT <MESSAGE>\n  Print MESSAGE and wait for a tag to be presented.",
     "WRITEHEX": "WRITEHEX <BLOCK> <HEX>\n  Write HEX data to BLOCK (hex block number).",
+    # ---- ISO 15693 / ICODE group ----
+    "ISO15693": "ISO15693 <SUBCOMMAND> [ARGS]   ISO/IEC 15693 + NXP ICODE native commands (alias ICODE).\n"
+                "  RFIDIOt builds the frames; the reader transceives them. Native commands need a 15693\n"
+                "  transceiver (-R READER_PROXMARK); block READ/WRITE/DUMP also work on a PC/SC storage-\n"
+                "  card reader (OMNIKEY, -r). Most subcommands\n"
+                "  work non-addressed on a single tag in the field; run ISO15693 SELECT to address by UID.\n"
+                "  `ISO15693 <SUBCOMMAND> ?` for detail. Subcommands (alphabetical):\n"
+                "    CUSTOM DECODE DESTROY DUMP EAS INFO INVENTORY LOCK LOCKAFI LOCKDSFID LOCKEAS NXPINFO\n"
+                "    PRIVACY QUIET RANDOM RAW READ RESET RESETEAS SECURITY SELECT SELFTEST SETEAS SIGNATURE\n"
+                "    WRITE WRITEAFI WRITEDSFID WRITEEASID",
+    "ISO15693 INFO": "ISO15693 INFO\n  Get System Information (0x2B): DSFID, AFI, memory size (blocks x bytes) and IC reference.",
+    "ISO15693 INVENTORY": "ISO15693 INVENTORY\n  Inventory/anticollision (0x01): return the UID of a vicinity tag in the field.",
+    "ISO15693 DUMP": "ISO15693 DUMP [<FIRST> <LAST>]\n  Read and display blocks (hex) with ASCII. With no range, reads from 0 until the first\n  out-of-range block. Works on the Proxmark and on a PC/SC storage-card reader (OMNIKEY).",
+    "ISO15693 READ": "ISO15693 READ <BLOCK> [<COUNT>]\n  Read COUNT (decimal, default 1) blocks from BLOCK (hex). Goes via card.readblock(), so\n  it works on the Proxmark (native) and a PC/SC storage-card reader (OMNIKEY, FF B0).",
+    "ISO15693 WRITE": "ISO15693 WRITE <BLOCK> <HEX>\n  Write one block (BLOCK hex). Via card.writeblock(): Proxmark native (addressed) or a\n  PC/SC storage-card reader (OMNIKEY, FF D6).",
+    "ISO15693 LOCK": "ISO15693 LOCK <BLOCK>\n  Lock Block (0x22) - permanent. BLOCK hex.",
+    "ISO15693 SECURITY": "ISO15693 SECURITY <FIRST> <COUNT>\n  Get Multiple Block Security Status (0x2C): the lock map (bit0 = locked). FIRST hex, COUNT hex.",
+    "ISO15693 WRITEAFI": "ISO15693 WRITEAFI <HEX>\n  Write AFI (0x27) - the Application Family Identifier byte.",
+    "ISO15693 WRITEDSFID": "ISO15693 WRITEDSFID <HEX>\n  Write DSFID (0x29) - the Data Storage Format IDentifier byte.",
+    "ISO15693 LOCKAFI": "ISO15693 LOCKAFI\n  Lock AFI (0x28) - permanent.",
+    "ISO15693 LOCKDSFID": "ISO15693 LOCKDSFID\n  Lock DSFID (0x2A) - permanent.",
+    "ISO15693 SELECT": "ISO15693 SELECT\n  Select (0x25): put the inventoried UID into the Selected state (run INVENTORY/INFO first).",
+    "ISO15693 RESET": "ISO15693 RESET\n  Reset to Ready (0x26): return the tag(s) to the Ready state.",
+    "ISO15693 QUIET": "ISO15693 QUIET\n  Stay Quiet (0x02): silence the addressed tag until it leaves the field (needs a UID).",
+    "ISO15693 EAS": "ISO15693 EAS\n  ICODE EAS Alarm (0xA5): returns the EAS alarm sequence if the anti-theft bit is armed.",
+    "ISO15693 SETEAS": "ISO15693 SETEAS\n  ICODE Set EAS (0xA2): arm the Electronic Article Surveillance (anti-theft) bit.",
+    "ISO15693 RESETEAS": "ISO15693 RESETEAS\n  ICODE Reset EAS (0xA3): disarm the anti-theft bit.",
+    "ISO15693 LOCKEAS": "ISO15693 LOCKEAS\n  ICODE Lock EAS (0xA4): make the EAS bit permanent.",
+    "ISO15693 WRITEEASID": "ISO15693 WRITEEASID <HEX>\n  ICODE Write EAS ID (0xA7): 2-byte EAS identifier.",
+    "ISO15693 NXPINFO": "ISO15693 NXPINFO\n  Get NXP System Information (0xAB): protection pointer / config (raw; chip-specific).",
+    "ISO15693 SIGNATURE": "ISO15693 SIGNATURE\n  Read Signature (0xBD): the IC originality signature (32 bytes on ICODE SLIX2/DNA), then\n"
+                          "  verify it against NXP's public keys (ECDSA / secp128r1) - reports GENUINE or\n"
+                          "  NOT VERIFIED. This is the real anti-clone check.",
+    "ISO15693 RANDOM": "ISO15693 RANDOM\n  Get Random Number (0xB2): first step of the SLIX/SLIX2 password handshake.",
+    "ISO15693 PRIVACY": "ISO15693 PRIVACY\n  Enable Privacy (0xBA, SLIX2): put the tag into privacy mode (answers only after auth).",
+    "ISO15693 DESTROY": "ISO15693 DESTROY CONFIRM\n  Destroy (0xB9, SLIX2): permanently disable the tag. IRREVERSIBLE - needs the CONFIRM word.",
+    "ISO15693 RAW": "ISO15693 RAW <HEX> [NOCRC]\n  Transceive an arbitrary 15693 frame (flags+cmd+...). CRC is appended unless NOCRC.",
+    "ISO15693 CUSTOM": "ISO15693 CUSTOM <CMD> [<HEX>]\n  Send an NXP custom command: CMD hex (>=0xA0), optional data. NXP mfg code 0x04 is inserted.",
+    "ISO15693 DECODE": "ISO15693 DECODE <HEX>\n  Offline: decode a response frame (checks CRC if present, splits flags/payload). No reader.",
+    "ISO15693 SELFTEST": "ISO15693 SELFTEST\n  Offline: run the frame-builder/CRC/parser self-test. No reader needed.",
     # ---- DESFire group ----
     "DESFIRE": "DESFIRE <SUBCOMMAND> [ARGS]   NXP DESFire native commands (SELECT the tag first;\n"
                "  modify commands need a session via AUTH). `DESFIRE <SUBCOMMAND> ?` for a\n"
@@ -651,11 +703,64 @@ def print_cmd_help(key):
     if key and key.upper().startswith("DESFIRE "):
         print("\n  No detailed help for '%s'. See `HELP DESFIRE` for the subcommand list.\n" % key)
         return
+    if key and key.upper().startswith("ISO15693 "):
+        print("\n  No detailed help for '%s'. See `HELP ISO15693` for the subcommand list.\n" % key)
+        return
     print("\n  Commands with detailed help (use `HELP <command>` or `<command> ?`):")
     tops = sorted(k for k in COMMAND_HELP if " " not in k)
     print("    " + "  ".join(tops))
-    print("  DESFire subcommands: `HELP DESFIRE <SUBCOMMAND>` or `DESFIRE <SUBCOMMAND> ?`\n")
+    print("  DESFire subcommands: `HELP DESFIRE <SUBCOMMAND>` or `DESFIRE <SUBCOMMAND> ?`")
+    print("  ISO15693/ICODE subcommands: `HELP ISO15693 <SUBCOMMAND>` or `ISO15693 <SUBCOMMAND> ?`\n")
 
+
+# A help request (`HELP ...`, `<command> ?`, `ISO15693 <sub> ?`, ...) must not open
+# a reader. Detect a help-only invocation and handle it before touching
+# rfidiot.card (whose first access opens the hardware). This mirrors the in-loop
+# help routing exactly, so the same keys reach print_cmd_help().
+def _help_only_target(a):
+    if not a:
+        return False
+    t = [x.upper() for x in a]
+    groups = ("DESFIRE", "ISO15693", "ICODE", "15693")
+
+    def _grp(x):
+        return "ISO15693" if x in ("ICODE", "15693") else x
+
+    # HELP / ? [target ...]
+    if t[0] in ("HELP", "?"):
+        if len(t) == 1:
+            return (None,)
+        if t[1] in groups and len(t) >= 3:
+            return (_grp(t[1]) + " " + t[2],)
+        return (_grp(t[1]) if t[1] in groups else t[1],)
+    # <command> ? | <command> HELP  (non-group commands)
+    if len(t) == 2 and t[1] in ("?", "HELP") and t[0] not in groups:
+        return (t[0],)
+    # group help: `GROUP ? [sub]` or `GROUP <sub> ?`
+    if t[0] in groups:
+        g = _grp(t[0])
+        if len(t) >= 2 and t[1] in ("?", "HELP"):
+            return (g + " " + t[2],) if len(t) >= 3 else (g,)
+        if len(t) == 3 and t[2] in ("?", "HELP"):
+            return (g + " " + t[1],)
+    return False
+
+
+_ht = _help_only_target(args)
+if _ht is not False:
+    print()
+    print_cmd_help(_ht[0])
+    sys.exit(False)
+
+# not a help-only invocation: open the reader now (first rfidiot.card access)
+try:
+    card = rfidiot.card
+except Exception as e:
+    print("Couldn't open reader! (%s)" % e)
+    sys.exit(True)
+
+print()
+card.info("rfidiot-cli v3.1j")
 
 # main loop
 args.reverse()
@@ -667,12 +772,13 @@ while args:
             print_cmd_help(None)
             continue
         target = args.pop().upper()
-        if target == "DESFIRE" and args:
-            target = "DESFIRE " + args.pop().upper()
+        if target in ("DESFIRE", "ISO15693", "ICODE", "15693") and args:
+            grp = "ISO15693" if target in ("ICODE", "15693") else target
+            target = grp + " " + args.pop().upper()
         print_cmd_help(target)
         continue
-    # `<command> ?` / `<command> HELP` -> that command's detailed help (DESFIRE handled below)
-    if command != "DESFIRE" and args and args[-1].upper() in ("?", "HELP"):
+    # `<command> ?` / `<command> HELP` -> that command's detailed help (groups handled below)
+    if command not in ("DESFIRE", "ISO15693", "ICODE", "15693") and args and args[-1].upper() in ("?", "HELP"):
         args.pop()
         print_cmd_help(command)
         continue
@@ -734,6 +840,248 @@ while args:
             card.waitfortag(message)
             while card.uid == current or card.uid == '':
                 card.waitfortag("")
+            print()
+            continue
+        if command in ("ISO15693", "ICODE", "15693"):
+            # ISO/IEC 15693 (vicinity cards) + NXP ICODE custom commands. RFIDIOt
+            # builds the frames (rfidiot/iso15693.py); the reader just transceives
+            # them (card.iso15693_transceive). Currently carried by the Proxmark3
+            # back-end (-R READER_PROXMARK); libnfc/PC-SC native 15693 is not yet
+            # wired (they raise a clear message). Most subcommands work on a single
+            # tag in the field non-addressed; run SELECT first to address by UID.
+            from rfidiot import iso15693 as _i15
+
+            if not args:
+                print_cmd_help("ISO15693")
+                continue
+            sub = args.pop().upper()
+            if sub in ("?", "HELP"):
+                print_cmd_help("ISO15693 " + args.pop().upper() if args else "ISO15693")
+                continue
+            # `ISO15693 <sub> ?` / `<sub> HELP` -> that subcommand's detailed help
+            if args and args[-1].upper() in ("?", "HELP"):
+                args.pop()
+                print_cmd_help("ISO15693 " + sub)
+                continue
+            # --- offline subcommands (no reader needed) ---
+            if sub == "SELFTEST":
+                print()
+                _i15.selftest()
+                print()
+                continue
+            if sub == "DECODE":
+                hx = args.pop().upper()
+                print()
+                if _i15.crc_ok(hx):
+                    print("  CRC: OK")
+                    hx = hx[:-4]
+                try:
+                    rflags, body = _i15.check_response(hx)
+                    print("  response flags: %02X" % rflags)
+                    print("  payload: %s (%s)" % (_i15._b2h(body), card.ReadablePrint(bytes(body))))
+                except _i15.ISO15693Error as e:
+                    print("  %s" % e)
+                print()
+                continue
+            # --- live subcommands: bind a helper to the reader ---
+            uid = card.uid if getattr(card, "uid", "") else None
+            # Addressed-only commands (writes, locks, EAS set/clear, select, quiet,
+            # privacy, destroy) need a UID - many ICODE tags ignore the unaddressed
+            # form. Inventory once to get it if a prior INVENTORY/SELECT didn't.
+            _NEED_UID = {"WRITE", "LOCK", "WRITEAFI", "WRITEDSFID", "LOCKAFI",
+                         "LOCKDSFID", "SELECT", "QUIET", "SETEAS", "RESETEAS",
+                         "LOCKEAS", "WRITEEASID", "PRIVACY", "DESTROY", "SIGNATURE"}
+            # Only the native-transceive path (Proxmark) needs an explicit UID to
+            # address; a PC/SC storage-card reader handles addressing internally.
+            if uid is None and sub in _NEED_UID and card.readertype == card.READER_PROXMARK:
+                try:
+                    uid = _i15.ISO15693(card).inventory()
+                    card.uid = uid
+                    print("\n    (addressing tag %s)" % uid)
+                except Exception as e:
+                    print("\n    could not inventory a tag to address: %s" % e)
+            iso = _i15.ISO15693(card, uid=uid, debug=card.DEBUG)
+            print()
+
+            def _run15(fn, label):
+                "run fn(), report card/reader errors uniformly; return result or None"
+                try:
+                    return fn()
+                except _i15.ISO15693Error as e:
+                    print("    %s: card error: %s" % (label, e))
+                except NotImplementedError as e:
+                    print("    %s: %s" % (label, e))
+                except Exception as e:
+                    print("    %s: failed: %s" % (label, e))
+                return None
+
+            if sub == "INVENTORY":
+                u = _run15(iso.inventory, "INVENTORY")
+                if u:
+                    print("    UID: %s  (NXP)" % u if u.upper().startswith("E004")
+                          else "    UID: %s" % u)
+                    card.uid = u
+            elif sub == "INFO":
+                info = _run15(iso.system_information, "INFO")
+                if info:
+                    print("    UID:         %s" % info["uid"])
+                    if "dsfid" in info:
+                        print("    DSFID:       %02X" % info["dsfid"])
+                    if "afi" in info:
+                        print("    AFI:         %02X" % info["afi"])
+                    if "blocks" in info:
+                        print("    Memory:      %d blocks x %d bytes (%d bytes)"
+                              % (info["blocks"], info["block_size"],
+                                 info["blocks"] * info["block_size"]))
+                    if "ic_reference" in info:
+                        print("    IC ref:      %02X" % info["ic_reference"])
+            elif sub == "SECURITY":
+                first = int(args.pop(), 16)
+                count = int(args.pop(), 16)
+                rows = _run15(lambda: iso.block_security_status(first, count), "SECURITY")
+                if rows:
+                    for blk, st in rows:
+                        print("    block %02X: %02X  %s" %
+                              (blk, st, "LOCKED" if st & 0x01 else "unlocked"))
+            elif sub == "READ":
+                # block read goes through card.readblock(), which works on the
+                # Proxmark (native 15693) AND a PC/SC storage-card reader (FF B0).
+                blk = int(args.pop(), 16)
+                count = int(args.pop()) if args and args[-1].isdigit() else 1
+                data = bytearray()
+                for b in range(blk, blk + count):
+                    if card.readblock(b):
+                        data += card.ToBinary(card.data)
+                    else:
+                        print("    read block %02X failed: %s"
+                              % (b, card.get_error_str(card.errorcode)))
+                        data = None
+                        break
+                if data:
+                    print("    %s  (%s)" % (_i15._b2h(data), card.ReadablePrint(bytes(data))))
+            elif sub == "DUMP":
+                # Only treat the next two tokens as a FIRST/LAST range if they are
+                # both hex - otherwise they are the next chained command (e.g.
+                # `ISO15693 DUMP ISO15693 INFO`), and a no-range DUMP reads to end.
+                explicit = False
+                if len(args) >= 2:
+                    try:
+                        int(args[-1], 16)
+                        int(args[-2], 16)
+                        explicit = True
+                    except ValueError:
+                        explicit = False
+                if explicit:
+                    first = int(args.pop(), 16)
+                    last = int(args.pop(), 16)
+                else:
+                    first, last = 0x00, 0xFF   # no range: read until the first out-of-range block
+                for blk in range(first, last + 1):
+                    if card.readblock(blk):
+                        d = card.ToBinary(card.data)
+                        print("    %02X: %s  %s"
+                              % (blk, _i15._b2h(d), card.ReadablePrint(bytes(d))))
+                    elif explicit:
+                        print("    %02X: read failed: %s"
+                              % (blk, card.get_error_str(card.errorcode)))
+                    else:
+                        break   # reached end of memory
+            elif sub == "WRITE":
+                # block write via card.writeblock(): Proxmark native (addressed)
+                # or PC/SC storage-card (FF D6).
+                blk = int(args.pop(), 16)
+                hx = args.pop().upper()
+                if card.writeblock(blk, hx):
+                    print("    block %02X written" % blk)
+                else:
+                    print("    write block %02X failed: %s"
+                          % (blk, card.get_error_str(card.errorcode)))
+            elif sub == "LOCK":
+                blk = int(args.pop(), 16)
+                if _run15(lambda: iso.lock_block(blk), "LOCK") is not None:
+                    print("    block %02X locked" % blk)
+            elif sub == "WRITEAFI":
+                afi = int(args.pop(), 16)
+                if _run15(lambda: iso.write_afi(afi), "WRITEAFI") is not None:
+                    print("    AFI set to %02X" % afi)
+            elif sub == "WRITEDSFID":
+                d = int(args.pop(), 16)
+                if _run15(lambda: iso.write_dsfid(d), "WRITEDSFID") is not None:
+                    print("    DSFID set to %02X" % d)
+            elif sub in ("LOCKAFI", "LOCKDSFID", "RESET", "QUIET", "SELECT"):
+                frame = {
+                    "LOCKAFI": lambda: _i15.lock_afi(uid),
+                    "LOCKDSFID": lambda: _i15.lock_dsfid(uid),
+                    "RESET": lambda: _i15.reset_to_ready(uid),
+                    "QUIET": lambda: _i15.stay_quiet(card.uid),
+                    "SELECT": lambda: _i15.select(card.uid),
+                }[sub]
+                if _run15(lambda: card.iso15693_transceive(_i15._b2h(frame())), sub) is not None:
+                    print("    %s sent" % sub)
+            # --- NXP ICODE custom commands ---
+            elif sub == "EAS":
+                seq = _run15(iso.eas_alarm, "EAS")
+                if seq is not None:
+                    print("    EAS armed - alarm sequence: %s" % _i15._b2h(seq))
+            elif sub in ("SETEAS", "RESETEAS", "LOCKEAS"):
+                fn = {"SETEAS": iso.set_eas, "RESETEAS": iso.reset_eas,
+                      "LOCKEAS": lambda: card.iso15693_transceive(_i15._b2h(_i15.lock_eas(uid)))}[sub]
+                if _run15(fn, sub) is not None:
+                    print("    %s done" % sub)
+            elif sub == "WRITEEASID":
+                hx = args.pop().upper()
+                if _run15(lambda: card.iso15693_transceive(
+                        _i15._b2h(_i15.write_eas_id(hx, uid))), "WRITEEASID") is not None:
+                    print("    EAS ID written")
+            elif sub == "NXPINFO":
+                r = _run15(lambda: card.iso15693_transceive(
+                    _i15._b2h(_i15.get_nxp_system_information(uid))), "NXPINFO")
+                if r:
+                    print("    raw: %s" % r)
+            elif sub == "SIGNATURE":
+                sig = _run15(iso.read_signature, "SIGNATURE")
+                if sig is not None:
+                    print("    originality signature (%d bytes):" % len(sig))
+                    print("    %s" % _i15._b2h(sig))
+                    res = _i15.verify_originality(card.uid or uid or "", sig)
+                    if res.get("valid"):
+                        print("    ORIGINALITY: GENUINE - ECDSA signature valid for")
+                        print("                 %s" % res["key_name"])
+                        print("                 (%s)" % res["params"])
+                    else:
+                        print("    ORIGINALITY: NOT VERIFIED - no NXP public key matched")
+                        print("                 (not a genuine NXP ICODE signature, a")
+                        print("                 clone, or an unknown/newer product key)")
+            elif sub == "RANDOM":
+                r = _run15(lambda: card.iso15693_transceive(
+                    _i15._b2h(_i15.get_random_number(uid))), "RANDOM")
+                if r:
+                    print("    %s" % r)
+            elif sub == "PRIVACY":
+                if _run15(lambda: card.iso15693_transceive(
+                        _i15._b2h(_i15.enable_privacy(uid))), "PRIVACY") is not None:
+                    print("    privacy mode enabled")
+            elif sub == "DESTROY":
+                if not (args and args.pop().upper() == "CONFIRM"):
+                    print("    DESTROY is IRREVERSIBLE - repeat as `DESTROY CONFIRM`")
+                elif _run15(lambda: card.iso15693_transceive(
+                        _i15._b2h(_i15.destroy(uid))), "DESTROY") is not None:
+                    print("    tag destroyed")
+            elif sub == "RAW":
+                hx = args.pop().upper()
+                nocrc = bool(args and args[-1].upper() == "NOCRC")
+                if nocrc:
+                    args.pop()
+                r = _run15(lambda: card.iso15693_transceive(hx, crc=not nocrc), "RAW")
+                print("    response: %s" % (r if r else "(no response)"))
+            elif sub == "CUSTOM":
+                cmd = int(args.pop(), 16)
+                data = args.pop().upper() if args and args[-1] not in ("?",) else ""
+                r = _run15(lambda: card.iso15693_transceive(
+                    _i15._b2h(_i15.custom(cmd, uid=uid, data=data))), "CUSTOM")
+                print("    response: %s" % (r if r else "(no response)"))
+            else:
+                print("    unknown ISO15693 subcommand '%s' - see `HELP ISO15693`" % sub)
             print()
             continue
         if command == "DESFIRE":
@@ -1594,7 +1942,7 @@ while args:
             continue
         if command == "IDENTIFY":
             print()
-            print("  Identiying TAG")
+            print("  Identifying TAG")
             print()
             # try ISO 14443-B if no Type A card (only libnfc/CCID distinguish them)
             if card.select() or card.select("B"):

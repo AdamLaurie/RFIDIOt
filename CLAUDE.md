@@ -60,8 +60,12 @@ Three layers:
    ePassport BAC/secure messaging). Reader dispatch is `if self.readertype ==
    self.READER_*` branches throughout — the reader-type constants (`READER_ACG`,
    `READER_PCSC`, `READER_LIBNFC`, `READER_FROSCH`, `READER_ANDROID`, `READER_DEMOTAG`,
-   `READER_CHAMELEON`, `READER_TWN4`, `READER_NONE`, and PC/SC subtypes `READER_ACS`/`READER_OMNIKEY`/`READER_SCM`) are
+   `READER_CHAMELEON`, `READER_TWN4`, `READER_PN5180`, `READER_PROXMARK`, `READER_NONE`, and PC/SC subtypes `READER_ACS`/`READER_OMNIKEY`/`READER_SCM`) are
    class attributes. Adding reader support to a method usually means adding a branch.
+   ISO 15693 / NXP ICODE native commands go through one such seam,
+   `iso15693_transceive()` (raw-frame dispatch; Proxmark3 real, libnfc/PC-SC stubbed);
+   block read/write additionally dispatch via `readblock`/`writeblock` (Proxmark native
+   or a PC/SC storage-card reader), so `ISO15693 READ/WRITE/DUMP` work on both.
 
 2. **`rfidiot/__init__.py`** — the runtime entry point every client script imports.
    On `import rfidiot` it parses `sys.argv` global options and applies config
@@ -155,6 +159,19 @@ Three layers:
      set the module's interface DIP switch to UART/HSU) or the PN5180.
 
 ### Support modules in `rfidiot/`
+- `iso15693.py` — ISO/IEC 15693 (vicinity cards) + NXP ICODE protocol layer:
+  request-flag handling, CRC-16/X-25, frame builders for the whole 15693 command set
+  and the ICODE customs, response parsers, an `ISO15693` driver class, and an offline
+  `selftest()`. Reader-agnostic (drives an `rfidiot.card` via `card.iso15693_transceive()`,
+  like `pace.py`). Exposed by `rfidiot-cli.py`'s `ISO15693`/`ICODE` command group.
+- `pyproxmark.py` — Proxmark3 (Iceman) back-end (`READER_PROXMARK`): drives the `pm3`
+  client's `hf 15 raw` as a raw ISO 15693 transceiver (RFIDIOt builds the frames). First
+  15693 transceive backend, hw-verified on an RDV4 (INVENTORY/INFO/READ/WRITE/SECURITY/
+  SIGNATURE); the `hf 15 raw` output parser is the piece most likely to need a tweak on a
+  different Iceman build (see `TODO.md` §24). Wires up **only** the Proxmark's 15693/ICODE
+  path — the device does far more (LF, 14443, MIFARE, iCLASS, Hitag, …); those are future
+  work. libnfc/PN53x and PC/SC native 15693 are not wired (no native 15693 on PN532/533;
+  the OMNIKEY driver exposes no transparent exchange).
 - `iclass_omnikey.py` — the OMNIKEY iCLASS transport used by `iclass.py`: the `0x42000C21`
   escape (standard CLA 80) and the secured CLA-84 session (3DES-EDE2-CBC + single-DES-CBC-MAC,
   public-domain KCUR reader session keys), ported from the holiman/loclass + ColdHeat

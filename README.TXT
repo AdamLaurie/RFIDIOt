@@ -50,6 +50,9 @@ a:
     second PC/SC slot, i.e. reader index 1 ('-r 1').
   - the original ACG and Frosch serial readers ('-R READER_ACG' / '-R READER_FROSCH',
     serial port via '-l', e.g. /dev/ttyUSB0).
+  - Proxmark3 (Iceman firmware) for native ISO 15693 / NXP ICODE ('-R READER_PROXMARK').
+    RFIDIOt builds the frames and drives the 'pm3' client's 'hf 15 raw' as a raw 15693
+    transceiver; used by rfidiot-cli.py's ISO15693 / ICODE command group (below).
   See docs/readers.md for per-model launch commands (SCL3711, ACR122U / Touchatag,
   ACR122U-WB-R via '-f ccid', OMNIKEY 5321, Chameleon Ultra, ...).
   Run any tool with '-h' for the full list of options.
@@ -91,6 +94,15 @@ or RSA-enciphered with '-E'), which updates the PIN Try Counter.
 mrpkey.py reads ePassports and passiveauth.py performs Passive Authentication
 (data-group integrity + DS/CSCA trust) against a public CSCA master list, flagging a
 passport SAFE / TAMPERED / UNTRUSTED. rfidiot-cli.py also reads contactless EMV.
+
+rfidiot-cli.py has an ISO 15693 / NXP ICODE command group ('ISO15693', alias 'ICODE'):
+inventory/anticollision, Get System Information, block read / write / dump / lock,
+AFI & DSFID, the ICODE EAS and privacy/kill customs, and an originality-signature
+check that verifies the card's ECDSA signature (secp128r1) against NXP's public key
+and reports GENUINE. The native commands run on a Proxmark3 (Iceman) via
+'-R READER_PROXMARK'; block read / write / dump also work on a PC/SC storage-card
+reader such as the OMNIKEY 5321 ('-r 1'). Run 'rfidiot-cli.py ISO15693 ?' for the
+subcommand list, or 'ISO15693 <SUBCOMMAND> ?' for detail on one.
 
 q: So what exactly is here?
 a: Please see http://www.rfidiot.org/documentation.html

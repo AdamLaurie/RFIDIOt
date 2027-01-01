@@ -24,7 +24,8 @@ the commands below work with `rfidiot-cli.py`, `ChAP.py`, `mrpkey.py`,
 Reader-type constants (`rfidiot/RFIDIOt.py`): `READER_ACG` 0x01, `READER_FROSCH`
 0x02, `READER_DEMOTAG` 0x03, `READER_PCSC` 0x04, `READER_OMNIKEY` 0x05,
 `READER_SCM` 0x06, `READER_ACS` 0x07, `READER_LIBNFC` 0x08, `READER_NONE` 0x09,
-`READER_ANDROID` 0x10, `READER_CHAMELEON` 0x11, `READER_TWN4` 0x12.
+`READER_ANDROID` 0x10, `READER_CHAMELEON` 0x11, `READER_TWN4` 0x12,
+`READER_PROXMARK` 0x13.
 
 ## Back-ends (what each launch option actually drives)
 
@@ -42,6 +43,7 @@ back-ends exist, so the same hardware can be driven more than one way.
 | `-R READER_CHAMELEON` | **Chameleon Ultra** | serial (USB CDC) | ISO 14443-A reader |
 | `-R READER_ACG` / `READER_FROSCH` / `READER_DEMOTAG` | **serial** | serial (`-l <port>`) | legacy serial readers (ACG LFX for 125 kHz LF, Frosch Hitag, DemoTag) |
 | `-R READER_ANDROID` | **Android** (`pyandroid`) | TCP socket | a phone running a companion app as the reader (dormant / Py3-broken - see TODO 15) |
+| `-R READER_PROXMARK` | **Proxmark3 client** (`pyproxmark`) | shells out to `pm3` / `proxmark3` | a Proxmark3 (Iceman fw) driven as a raw **ISO 15693 / NXP ICODE** transceiver via `hf 15 raw`; RFIDIOt builds the frames. The Proxmark does far more (LF, 14443-A/B, MIFARE, iCLASS, Hitag, sniffing, ...) - RFIDIOt currently wires up only its native 15693/ICODE path |
 
 At the top level, **`-f` is the libnfc / NFC-chip stack** and **`-r` is the PC/SC
 smart-card stack**. With `-f` you drive an NFC chip (a PN53x) and the host/chip
@@ -84,6 +86,7 @@ on hardware in these sessions.
 | **Frosch HTRM112** (serial) | `-R READER_FROSCH -l <port>` | serial | Hitag / 125 kHz; not hardware-tested in Py3 |
 | **IAIK DemoTag** (serial) | `-R READER_DEMOTAG -l <port>` | serial | vestigial; not hardware-tested in Py3 |
 | **Android phone** | `-R READER_ANDROID` | TCP socket (`pyandroid`) | companion-app reader; dormant / Py3-broken (see TODO 15) |
+| **Proxmark3** (Iceman fw) | `-R READER_PROXMARK` | Proxmark3 client (`pyproxmark`) | native ISO 15693 / NXP ICODE via `rfidiot-cli.py ISO15693`/`ICODE`; INVENTORY/INFO/READ/WRITE/SECURITY/SIGNATURE verified on an RDV4 |
 
 The firmware on a TWN4 decides its route: a Simple Protocol TWN4 is a serial
 device, a PC/SC one is a CCID reader (driven via `pcscd` with `-r <n>` or directly
@@ -225,6 +228,37 @@ python3 pn532emulate.py ...
 **Verified:** full ePassport MITM relay (BAC + secure messaging) over the ACS
 path.
 
+## Proxmark3 (native ISO 15693 / NXP ICODE)
+
+A Proxmark3 on the **Iceman** firmware, driven through its client (`pm3`, else
+`proxmark3`, auto-detected on `$PATH`). The Proxmark3 is a full-featured LF+HF
+research tool (125 kHz LF, ISO 14443-A/B, MIFARE, ISO 15693, iCLASS, Hitag, raw
+sniffing, standalone modes, ...); RFIDIOt's `pyproxmark` back-end currently wires
+up just one slice of that - its native **ISO 15693 / NXP ICODE** support. RFIDIOt
+builds the 15693 frames itself (`rfidiot/iso15693.py`) and uses the client's
+`hf 15 raw` to put them on the air, so all protocol logic stays in RFIDIOt and
+survives client/firmware revisions. Extending the back-end to the Proxmark's other
+protocols (14443, LF, ...) is future work.
+
+```sh
+python3 rfidiot-cli.py -R READER_PROXMARK ISO15693 INVENTORY   # UID of a vicinity tag
+python3 rfidiot-cli.py -R READER_PROXMARK ISO15693 INFO        # Get System Information
+python3 rfidiot-cli.py -R READER_PROXMARK ISO15693 DUMP        # all blocks
+python3 rfidiot-cli.py -R READER_PROXMARK ISO15693 SIGNATURE   # originality (ECDSA) check
+python3 rfidiot-cli.py ISO15693 ?                              # full subcommand list
+```
+
+This is the only back-end that sends *native* 15693 / ICODE commands (system
+info, security/lock status, AFI/DSFID, the EAS & privacy customs, the originality
+signature). Plain **block read / write / dump** additionally work on a PC/SC
+storage-card reader (see OMNIKEY, `-r 1`) via `FF B0` / `FF D6`, so
+`ISO15693 READ/WRITE/DUMP` are not Proxmark-only.
+
+**Verified** on a Proxmark3 RDV4 (Iceman) against NXP ICODE SLIX2 tags:
+INVENTORY, INFO, READ, WRITE (reversible), SECURITY (per-block lock status), and
+SIGNATURE (secp128r1 originality check, reported GENUINE); dumped and compared
+five SLIX2 cards across this back-end and the OMNIKEY.
+
 ---
 
 ## Serial readers (ACG / Frosch / DemoTag) and Android
@@ -257,6 +291,16 @@ hardware-verified.
 | HID Prox / iCLASS | no | no | OMNIKEY only | no | no (not implemented yet) | no | no |
 | Card emulation | PN53x target mode (incl. full Type 4 via `relayuid` host-side T=CL) | PN532 target mode | ACS (ACR122U) only | its own slots | no | no | no |
 
+The **Proxmark3** back-end (`-R READER_PROXMARK`) is not in this matrix because
+RFIDIOt currently drives only its native **ISO 15693 / NXP ICODE** support
+(inventory, Get System Information, block read/write/dump, lock, AFI/DSFID, the
+EAS & privacy customs, and the originality signature). The Proxmark3 *device*
+does far more (LF, 14443-A/B, MIFARE, iCLASS, Hitag, sniffing, ...); wiring those
+protocols into the back-end is future work, so today RFIDIOt's Proxmark path does
+not cover the 14443 / 7816 / MIFARE rows above. Conversely, plain 15693 **block
+read/write/dump** also run on a PC/SC storage-card reader (the OMNIKEY, `-r 1`),
+so those three are not Proxmark-only.
+
 ### Tools by what they need
 
 | Needs | Tools | Readers |
@@ -270,6 +314,7 @@ hardware-verified.
 | | `froschtest.py` | Frosch only |
 | | `eeprom.py` | ACG only |
 | HID Prox | `hidprox.py` | OMNIKEY (PC/SC) only |
+| ISO 15693 / NXP ICODE | `rfidiot-cli.py` (`ISO15693` / `ICODE` group) | Proxmark3 (`-R READER_PROXMARK`) for the native commands; block read/write/dump also on a PC/SC storage-card reader (OMNIKEY `-r 1`) |
 | card emulation | `pn532emulate.py` | libnfc PN53x, or an ACR122U over PC/SC (`-r`) or `-f ccid`. Its **Type 4** path lets the chip run T=CL, so it needs a **PN532** (ACR122U): a **PN533** (SCL3711) hands the RATS up and is refused here — use `relayuid.py` for Type 4 on a PN533. Type 2 works on either. Over `-f ccid` it can't be interrupted mid-wait (a tool that stops early waits for any reader to be presented; a hard kill needs a replug) |
 | | `emulateuid.py` | **libnfc PN53x only** (SCL3711): emulate any 4/7/10-byte UID at the ISO 14443-3 layer (beats the chip's hard-wired `08`), via AutoColl priming. UID layer only — no APDUs |
 | | `relayuid.py` | **libnfc PN53x** emulator (SCL3711) presenting a chosen/cloned UID **and** full ISO 14443-4, with the host running T=CL in raw target mode (so Type 4 works on a PN533). Relays APDUs to a real card on a local reader (`-c ccid`/`eccid`/libnfc) or a remote agent (`-c tcp:HOST:PORT` + `relayuid -S`). Verified: passport (BAC/DG2) and EMV (cert chain), single-host and over a socket |
