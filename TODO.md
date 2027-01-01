@@ -970,3 +970,87 @@ and test (our card is an EV1, HW major 0x01; EV2 = 0x12, EV3 = 0x33).
 When an EV2/EV3 lands: add the 0x71/0x77 auth + TI/CmdCtr SM as a new `sm` scheme in
 `DESFire_Session` (the dispatch in df_apdu/df_send/df_read already branches on `sm`), then
 the key-set / transaction-MAC / proximity / SDM commands on top.
+
+## 20. ISO 15693 / NXP ICODE command set - **[built + hw-verified on Proxmark3 RDV4]**
+Verified on a Proxmark3 RDV4 (latest Iceman) against an ICODE SLIX2: INVENTORY, INFO,
+READ (single + multiple), DUMP, SECURITY, WRITE (addressed; reversible test), and
+SIGNATURE with **originality verification** (ECDSA/secp128r1 against NXP's public key -
+reports GENUINE; offline self-test vector in `iso15693.selftest()`). The `hf 15 raw`
+parser was confirmed against the real client output; writes need ADDRESSED mode (the
+driver auto-inventories for the UID). Block READ/WRITE/DUMP are wired through
+`card.readblock()`/`writeblock()` (new READER_PROXMARK branches), so they also run on a
+PC/SC storage-card reader (OMNIKEY FF B0/FF D6) - verified both ways; the native-only
+commands (INFO/SECURITY/EAS/AFI/DSFID/SIGNATURE/…) stay Proxmark-only. As a side effect
+the legacy `DUMP`/`WRITEHEX` commands now work on the Proxmark too. Remaining:
+persistent-session for the SLIX2/DNA password handshakes, and the other-reader backends
+(below).
+
+Reader-agnostic ISO/IEC 15693 + NXP ICODE native command layer:
+- `rfidiot/iso15693.py` - protocol logic only (request flags, CRC-16/X-25, frame
+  builders for the whole 15693 command set + the ICODE customs, response parsers,
+  an `ISO15693` driver class, and an offline `selftest()`). Drives an `rfidiot.card`
+  like `pace.py` does; no hardware needed to exercise the builders/parsers
+  (`python3 -m rfidiot.iso15693`, or `ISO15693 SELFTEST` in rfidiot-cli).
+- `card.iso15693_transceive()` in `RFIDIOt.py` - the reader-dispatch seam.
+- `rfidiot/pyproxmark.py` + `READER_PROXMARK` - first transceive back-end, driving the
+  Proxmark3 (Iceman) `pm3` client's `hf 15 raw`. RFIDIOt builds the frames; the PM3 is a
+  raw transceiver.
+- `rfidiot-cli.py` `ISO15693`/`ICODE` command group (per-command help, RAW/CUSTOM escape
+  hatches for the long tail).
+
+Verification / follow-ups (need the hardware):
+- **Flash latest Proxmark firmware**, then verify `ISO15693 INVENTORY/INFO/DUMP/SECURITY`
+  against the ICODE SLI (UID E004010822A02035). The one genuinely untested piece is
+  `pyproxmark._parse_raw_response` - the `hf 15 raw` output format drifts between Iceman
+  releases; run any command with `-d` to dump the raw client text the parser is fed, and
+  adjust the anchor/fallback if a release prints differently.
+- Decide one-shot vs persistent `pm3` session: the current back-end runs one `pm3 -c`
+  per transceive (fine for the stateless inspect/validity commands). The SLIX2/DNA
+  password handshakes (`RANDOM` -> `SETPWD`, `PRIVACY`, `DESTROY`) need the field held
+  across frames in one client session - wire a persistent client (or batch with `;`)
+  before relying on those.
+- **Other readers** (user has a 2nd reader to bring home): the libnfc/PN53x and PC/SC
+  branches of `iso15693_transceive` raise a clear "not wired" message today. PN532/533
+  have no native 15693; a PC/SC reader that implements v2 Part 3 transparent session
+  (e.g. ACR1252U) is the realistic PC/SC path. The OMNIKEY 5321 driver does NOT expose
+  transparent exchange (only storage-card read/write - confirmed), so native 15693 is
+  unreachable there.
+- ICODE DNA AES mutual auth (the crypto side of the DNA command set) is out of scope for
+  this first cut - `READ_CONFIG`/`WRITE_CONFIG`/`PICK_RANDOM_ID` codes are defined but the
+  AES challenge-response flow is not implemented.
+- **Extend the Proxmark back-end beyond 15693**: `pyproxmark`/`READER_PROXMARK` currently
+  wires up only the native ISO 15693 / NXP ICODE path (`hf 15 raw`). The Proxmark3 itself
+  is a full LF+HF platform (125 kHz LF, ISO 14443-A/B, MIFARE, iCLASS, Hitag, sniffing,
+  standalone modes, ...). Driving those via the client (`hf 14a raw`, `hf mf`, `lf ...`,
+  `hf iclass ...`) would let the back-end serve the 14443/7816/MIFARE/LF tools too - a
+  sizeable but natural follow-on now the client-transport plumbing exists.
+
+## 21. PC/SC OMNIKEY (CardMan 5321) retrofits
+Issues found while bringing up the ISO 15693 work on the OMNIKEY 5321; deferred
+here rather than fixed inline.
+- **Direct-CCID `select()` crash without pyscard - [DONE, verify/commit]**: the raw
+  `-r ccid[:bus:dev]` path (no pcscd) went through the `READER_PCSC` `select()`, which
+  unconditionally referenced the `smartcard` module (`_pcsc_wait_present` and
+  `smartcard.Exceptions.*`), so it `NameError`ed when pyscard wasn't installed - exactly
+  the config that path is meant to serve. Fixed by aliasing the pyscard exception classes
+  (with no-pyscard fallbacks) and gating `_pcsc_wait_present()` on `ccid_spec is None`
+  (VERSION 3.1q). Confirm it's committed with a regression note.
+- **Native ISO 15693 commands are unreachable on the 5321**: the HID `ifdokccid`
+  contactless driver exposes only the PC/SC storage-card abstraction (UID via `FF CA`,
+  Read/Write Single Block via `FF B0`/`FF D6`). PC/SC v2 Part 3 **transparent session**
+  (`FF C2 ...`) is NOT supported - probed and returns `Transaction failed (0x80100016)`,
+  as do `FF FE`/`FF 30` escape guesses. So `card.iso15693_transceive()` cannot be wired
+  to the OMNIKEY via SCardTransmit. Possible (low-priority, likely dead-end on Linux)
+  retrofit: the OMNIKEY proprietary contactless API via `SCardControl` escape
+  (CM_IOCTL / OKCS-style IOCTLs) - undocumented for Linux/ifdokccid. A PC/SC reader that
+  *does* implement transparent session (e.g. ACR1252U) is the realistic PC/SC backend.
+- **Coarse tag typing - [DONE, hw-verified]**: the 5321's storage-card ATR reports the
+  whole ICODE SL2 family as PIX `0014`; it cannot send Get System Information for the IC
+  reference. Fixed two ways: the `PCSC_NAME` `0014` entry is relabelled "ICODE SLI/SLIX/
+  SLIX2" (accurate family), and `pcsc_iso15693_variant()` adds a read-only memory-size
+  probe (the reader errors past end-of-memory) that narrows 80-block SLIX2 vs 28-block
+  SLI/SLIX - shown in IDENTIFY as "(memory size: ICODE SLIX2 (80 blocks))". Verified on
+  two SLIX2 cards. SLI vs SLIX (same 28-block memory) still can't be separated on PC/SC.
+- **Contactless slot discoverability**: the contactless interface only appears as a 2nd
+  PC/SC slot (`-r 1`) once HID's proprietary `ifdokccid` driver is installed (libccid
+  drives the contact slot only). Worth a line in the README/install notes.

@@ -52,10 +52,23 @@ from . import pyandroid
 try:
     import smartcard
     import smartcard.CardRequest
+    import smartcard.Exceptions
 
     IOCTL_SMARTCARD_VENDOR_IFD_EXCHANGE = smartcard.scard.SCARD_CTL_CODE(1)
+    # pyscard exceptions the PC/SC select path catches; aliased so the
+    # direct-CCID path (which runs without pyscard) can name them safely
+    _PCSC_NOCARD_EXC = smartcard.Exceptions.NoCardException
+    _PCSC_CONN_EXC = smartcard.Exceptions.CardConnectionException
 except:
     print("*** Warning - no pyscard installed or pcscd not running")
+
+    # fallbacks so READER_PCSC select() (used by the raw -r ccid back-end,
+    # which needs no pyscard) can reference these without a NameError
+    class _PCSC_NOCARD_EXC(Exception):
+        pass
+
+    class _PCSC_CONN_EXC(Exception):
+        pass
 
 try:
     from .pynfc import get_version
@@ -266,6 +279,19 @@ class rfidiot:
                     print("TWN4: %s" % e)
                     sys.exit(True)
                 self.readername = self.twn4.readername
+            # Proxmark3 (Iceman) driven through the pm3 client, used as a raw
+            # ISO 15693 / NXP ICODE transceiver (see pyproxmark.py + iso15693.py)
+            elif self.readertype == self.READER_PROXMARK:
+                from . import pyproxmark
+
+                try:
+                    # -l names the serial port (or the client binary); None lets
+                    # the pm3 wrapper auto-detect the device.
+                    self.proxmark = pyproxmark.Proxmark(port=port, debug=self.DEBUG)
+                except pyproxmark.ProxmarkError as e:
+                    print("Proxmark: %s" % e)
+                    sys.exit(True)
+                self.readername = self.proxmark.readername
             # Andoid reader
             elif self.readertype == self.READER_ANDROID:
                 self.android = pyandroid.Android()
@@ -312,7 +338,7 @@ class rfidiot:
     #
     # MRPmrzu: Machine Readable Passport - Machine Readable Zone - Upper
     # MRPmrzl Machine Readable Passport - Machine Readable Zone - Lower
-    VERSION = "3.1p"
+    VERSION = "3.1q"
     # Reader types
     READER_ACG = 0x01
     READER_FROSCH = 0x02
@@ -326,6 +352,7 @@ class rfidiot:
     READER_ANDROID = 0x10
     READER_CHAMELEON = 0x11
     READER_TWN4 = 0x12
+    READER_PROXMARK = 0x13  # Proxmark3 (Iceman), via the pm3 client - ISO 15693/ICODE
     # TAG related globals
     errorcode = ""
     binary = ""
@@ -899,7 +926,7 @@ class rfidiot:
         "0011": "SRF55V02S",
         "0012": "TAG_IT",
         "0013": "LRI512",
-        "0014": "ICODESLI",
+        "0014": "ICODE SLI/SLIX/SLIX2",   # PC/SC registry PIX for the whole ICODE SL2 family
         "0015": "TEMPSENS",
         "0016": "I.CODE1",
         "0017": "PicoPass 2K",
@@ -1046,6 +1073,11 @@ class rfidiot:
                 print("Android Reader")
             if self.readertype == self.READER_TWN4:
                 print(self.readername)
+            if self.readertype == self.READER_PROXMARK:
+                print(self.readername)
+                ver = getattr(self.proxmark, "version", "")
+                if ver:
+                    print("          (%s)" % ver)
             print()
 
     @staticmethod
@@ -1286,6 +1318,37 @@ class rfidiot:
         finally:
             scard.SCardReleaseContext(hcontext)
 
+    def iso15693_transceive(self, frame_hex, crc=True, keepfield=False):
+        """Put one raw ISO/IEC 15693 request frame on the air and return the
+        card's response as an uppercase hex string (CRC stripped), or None if the
+        card was silent. `frame_hex` is the request WITHOUT its CRC; with crc=True
+        the reader appends and verifies it. keepfield leaves the RF field on.
+
+        This is the reader-agnostic front end used by rfidiot/iso15693.py, which
+        holds all the frame builders and response parsers. Reader dispatch lives
+        here, as for every other protocol in the library."""
+        if self.readertype == self.READER_PROXMARK:
+            return self.proxmark.transceive15693(frame_hex, crc=crc, keepfield=keepfield)
+        if self.readertype == self.READER_LIBNFC:
+            # EXPERIMENTAL / not yet implemented: the PN532/PN533 have no native
+            # ISO 15693 mode in InListPassiveTarget, and InCommunicateThru cannot
+            # frame its 1-of-4 coding, so 15693 on libnfc needs low-level PN53x
+            # register programming. Left for a reader with real 15693 support.
+            raise NotImplementedError(
+                "ISO 15693 over libnfc/PN53x is not implemented (no native 15693 "
+                "mode on this chipset) - use a Proxmark3 (-R READER_PROXMARK)")
+        if self.readertype == self.READER_PCSC:
+            # EXPERIMENTAL / not yet implemented: native 15693 needs the reader's
+            # PC/SC v2 Part 3 transparent-exchange channel. The OMNIKEY 5321's
+            # driver does not offer it (only storage-card read/write); readers
+            # such as the ACR1252U do - wiring that is future work.
+            raise NotImplementedError(
+                "native ISO 15693 commands need a PC/SC transparent session, which "
+                "this reader/driver does not expose - use -R READER_PROXMARK (plain "
+                "block read/write/dump DO work here, via the storage-card path)")
+        raise NotImplementedError(
+            "ISO 15693 native commands are not supported on this reader type")
+
     def select(self, cardtype="A") -> bool:
         if self.DEBUG:
             print("in select")
@@ -1339,18 +1402,21 @@ class rfidiot:
                 # start a new connection in case TAG has been switched
                 try:
                     self.pcsc_connection.disconnect()
-                except smartcard.Exceptions.CardConnectionException:
+                except _PCSC_CONN_EXC:
                     pass
                 # a contactless reader/field that has gone to sleep can report no
                 # card on the first connect; wait for a card-present event (which
                 # also wakes pcscd's polling) before connecting, then connect with
-                # a short retry as a backstop
-                self._pcsc_wait_present()
+                # a short retry as a backstop. The wakeup drives pcscd's PC/SC
+                # status API, so it is meaningless (and pyscard-dependent) on the
+                # raw -r ccid back-end, which talks to usbdevfs directly.
+                if self.ccid_spec is None:
+                    self._pcsc_wait_present()
                 for _attempt in range(5):
                     try:
                         self.pcsc_connection.connect()
                         break
-                    except smartcard.Exceptions.NoCardException:
+                    except _PCSC_NOCARD_EXC:
                         if _attempt == 4:
                             raise
                         time.sleep(0.2)
@@ -1364,7 +1430,7 @@ class rfidiot:
                     self.acs_select_tag()
                 else:
                     self.pcsc_send_apdu(self.PCSC_APDU["GUID"])
-            except smartcard.Exceptions.NoCardException:
+            except _PCSC_NOCARD_EXC:
                 self.errorcode = self.PCSC_NO_CARD
                 return False
             except:
@@ -1478,6 +1544,22 @@ class rfidiot:
             except ValueError as e:
                 self.errorcode = "Error selecting card using LIBNFC" + str(e)
                 return False
+
+        if self.readertype == self.READER_PROXMARK:
+            # The Proxmark back-end is an ISO 15693 transceiver; "select" means
+            # inventory the field for a vicinity card and remember its UID.
+            from . import iso15693
+
+            try:
+                uid = iso15693.ISO15693(self, debug=self.DEBUG).inventory()
+            except Exception as e:
+                if self.DEBUG:
+                    print("15693 inventory failed: %s" % e)
+                self.errorcode = self.PCSC_NO_CARD
+                return False
+            self.uid = self.data = uid
+            self.tagtype = "ISO 15693"
+            return True
 
         if self.readertype == self.READER_CHAMELEON:
             if cardtype != "A":
@@ -2330,6 +2412,19 @@ class rfidiot:
                 count += 1
             self.errorcode = ""
             return True
+        if self.readertype == self.READER_PROXMARK:
+            # native ISO 15693 Read Single Block (addressed if a UID is known)
+            from . import iso15693
+
+            try:
+                data = iso15693.ISO15693(self, uid=(self.uid or None)).read_block(block)
+            except Exception as e:
+                self.errorcode = str(e)
+                self.data = ""
+                return False
+            self.data = iso15693._b2h(data)
+            self.errorcode = ""
+            return True
         if self.readertype == self.READER_PCSC:
             if self.readersubtype == self.READER_ACS:
                 return self.acs_read_block(block)
@@ -2449,6 +2544,18 @@ class rfidiot:
                 return True
             self.errorcode = "CU03"
             return False
+        if self.readertype == self.READER_PROXMARK:
+            # native ISO 15693 Write Single Block (auto-addressed: ICODE tags
+            # ignore the unaddressed form - write_block() inventories if needed)
+            from . import iso15693
+
+            try:
+                iso15693.ISO15693(self, uid=(self.uid or None)).write_block(block, data)
+            except Exception as e:
+                self.errorcode = str(e)
+                return False
+            self.errorcode = ""
+            return True
         if self.readertype == self.READER_PCSC:
             apdu = []
             apdu += self.PCSC_APDU["UPDATE_BLOCK"]
@@ -3213,6 +3320,30 @@ class rfidiot:
             "98": "Gemplus MPCOS",
         }.get(sak, "unknown (SAK %s)" % sak)
 
+    def pcsc_iso15693_variant(self):
+        """Best-effort ICODE SL2 sub-type from the user-memory size, read-only.
+
+        The OMNIKEY (and other PC/SC readers) can only report the PC/SC family
+        name (PIX 0014 = the whole ICODE SLI/SLIX/SLIX2 family) - it cannot send
+        the native Get System Information that carries the IC reference. But the
+        reader does error on a read past the end of memory, so the block count
+        separates the 80-block SLIX2 from the 28-block SLI/SLIX (SLI vs SLIX have
+        the same memory and can't be told apart this way). Returns a short string
+        or None; never raises (so it can't disturb IDENTIFY)."""
+        if self.readertype != self.READER_PCSC:
+            return None
+        saved_data, saved_err = getattr(self, "data", None), getattr(self, "errorcode", None)
+        try:
+            if self.readblock(0x4F):                       # block 79 present
+                return "ICODE SLIX2 (80 blocks)"
+            if self.readblock(0x1B) and not self.readblock(0x1C):  # 28 blocks, 0..27
+                return "ICODE SLI or SLIX (28 blocks)"
+        except Exception:
+            return None
+        finally:
+            self.data, self.errorcode = saved_data, saved_err
+        return None
+
     @staticmethod
     def PCSCGetTagType(atr) -> str:
         "get currently selected tag type from atr"
@@ -3270,6 +3401,15 @@ class rfidiot:
             else:
                 print()
             print("                            Name:  %s  %s" % (data[26:30], self.PCSC_NAME[data[26:30]]))
+            # PIX 0014 covers the whole ICODE SL2 family; the reader can't tell
+            # SLI/SLIX/SLIX2 apart, but a read-only memory-size probe can narrow it.
+            if data[26:30] == "0014":
+                try:
+                    variant = self.pcsc_iso15693_variant()
+                except Exception:
+                    variant = None
+                if variant:
+                    print("                                  (memory size: %s)" % variant)
             print("                                 RFU:  %s" % data[30:-2])
             spaces = histlen * 2
         else:
